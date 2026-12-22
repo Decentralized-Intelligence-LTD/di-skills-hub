@@ -6,7 +6,7 @@
  * Supports three access modes:
  *   1. Instant Sandbox (--sandbox, built-in public key di_test_public — zero wallet, zero key)
  *   2. DI API Key      (DI_API_KEY env or --api-key di_live_*)
- *   3. x402 Pay-Per-Run ($0.01 U on BSC via Binance Agentic Wallet `baw`: preview -> confirm -> execute)
+ *   3. x402 Pay-Per-Run (BSC via Binance Agentic Wallet `baw`: preview -> confirm -> execute)
  *
  * Subcommands:
  *   kols     [--track <query>] [--limit <n>] [--api-base <url>]
@@ -15,13 +15,39 @@
  *   execute  --payment-id <uuid> --selected-index <n> --question <str>
  *            [--idempotency-key <uuid>] [--kols a,b,c] [--lang zh|en] [--json] [--api-base <url>]
  *   status   --run-id <uuid> [--api-key <key>] [--api-base <url>]
+ *   version  [--api-base <url>]
+ *   upgrade  [--yes] [--api-base <url>]
  */
 
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = dirname(__filename);
+const SKILL_DIR = resolve(__dirname, "..");
+const REPO_ROOT = resolve(SKILL_DIR, "..", "..");
+
+export const FALLBACK_SKILL_VERSION = "0.1.1";
+export const SKILL_REPO_SLUG = "Decentralized-Intelligence-LTD/di-skills-hub";
+export const UPGRADE_COMMAND = `npx skills add ${SKILL_REPO_SLUG} --skill di-roundtable -g -y`;
+
+export function readLocalSkillVersion(skillMdPath = join(SKILL_DIR, "SKILL.md")) {
+  try {
+    const raw = readFileSync(skillMdPath, "utf8");
+    const fm = raw.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+    const block = fm ? fm[1] : raw;
+    const m = block.match(/^\s*version:\s*['"]?([0-9]+\.[0-9]+\.[0-9]+)['"]?\s*$/m);
+    if (m && m[1]) return m[1];
+  } catch {
+    // fall back to constant
+  }
+  return FALLBACK_SKILL_VERSION;
+}
+
+export const SKILL_VERSION = readLocalSkillVersion();
 
 export const PUBLIC_SANDBOX_KEY = "di_test_public";
 export const DEFAULT_API_BASE = (
@@ -36,6 +62,59 @@ process.stdout.on("error", (err) => {
   if (err && err.code === "EPIPE") process.exit(0);
   throw err;
 });
+
+export function parseSemver(raw) {
+  const s = String(raw || "")
+    .trim()
+    .replace(/^[vV]/, "")
+    .split(/[-+]/)[0];
+  const parts = s.split(".");
+  if (parts.length !== 3) return null;
+  const nums = parts.map((p) => (/^\d+$/.test(p) ? Number(p) : NaN));
+  if (nums.some((n) => !Number.isInteger(n) || n < 0)) return null;
+  return nums;
+}
+
+export function compareSemver(a, b) {
+  const pa = parseSemver(a);
+  const pb = parseSemver(b);
+  if (!pa || !pb) return null;
+  for (let i = 0; i < 3; i++) {
+    if (pa[i] < pb[i]) return -1;
+    if (pa[i] > pb[i]) return 1;
+  }
+  return 0;
+}
+
+export function buildClientHeader(clientSurface = "skill", version = SKILL_VERSION) {
+  const name = clientSurface === "mcp" ? "di-roundtable-mcp" : "di-roundtable-skill";
+  return `${name}/${version}`;
+}
+
+export function inspectVersionHeaders(resp, currentVersion = SKILL_VERSION) {
+  if (!resp || typeof resp.headers?.get !== "function") return null;
+  const latest = String(resp.headers.get("x-di-skill-latest") || "").trim();
+  const min = String(resp.headers.get("x-di-skill-min") || "").trim();
+  if (!latest || !parseSemver(latest)) return null;
+  const cmp = compareSemver(currentVersion, latest);
+  if (cmp !== null && cmp < 0) {
+    return {
+      currentVersion,
+      latestVersion: latest,
+      minVersion: min && parseSemver(min) ? min : null,
+      upgradeCommand: UPGRADE_COMMAND,
+    };
+  }
+  return null;
+}
+
+export function formatUpdateNoticeLine(notice, lang = "en") {
+  if (!notice || !notice.latestVersion) return "";
+  const cmd = notice.upgradeCommand || UPGRADE_COMMAND;
+  return lang === "zh"
+    ? `💡 [发现新版 di-roundtable v${notice.currentVersion} → v${notice.latestVersion}] 升级命令：${cmd}`
+    : `💡 [Update available: di-roundtable v${notice.currentVersion} -> v${notice.latestVersion}] Upgrade: ${cmd}`;
+}
 
 function parseArgs(argv) {
   const [subcommand, ...rest] = argv;
@@ -99,7 +178,7 @@ export function runBaw(args) {
   const extraPaths = isWin ? [] : ["/opt/homebrew/bin", "/usr/local/bin"];
   const env = {
     ...process.env,
-    PATH: [...extraPaths, process.env.PATH || ""].filter(Boolean).join(pathSep),
+    PATH: [process.env.PATH || "", ...extraPaths].filter(Boolean).join(pathSep),
   };
 
   let stdout;
@@ -132,7 +211,7 @@ export function runBaw(args) {
     const raw = (err.stdout || err.stderr || err.message || "").toString().trim();
     if (/ENOENT|not recognized|command not found/i.test(raw)) {
       throw new Error(
-        "Binance Agentic Wallet CLI (`baw`) not found. Install `@binance/agentic-wallet`, or use `--sandbox` / `DI_API_KEY` without a wallet."
+        "Binance Agentic Wallet CLI (`baw`) not found. Choose one: (1) pass `--sandbox` for a free instant tryout, (2) set `DI_API_KEY` for API-key billing, or (3) install `npm install -g @binance/agentic-wallet` for x402 pay-per-run."
       );
     }
     try {
@@ -206,8 +285,14 @@ async function parseErrorResponse(resp) {
   const text = await resp.text();
   try {
     const j = JSON.parse(text);
-    const code = j?.error?.code ? `[${j.error.code}] ` : "";
-    const msg = j?.error?.message || text;
+    const errObj = j?.error || {};
+    const code = errObj.code ? `[${errObj.code}] ` : "";
+    const msg = errObj.message || text;
+    if (resp.status === 426 || errObj.code === "CLIENT_UPGRADE_REQUIRED") {
+      const cmd = errObj.upgrade_command || UPGRADE_COMMAND;
+      const notes = errObj.release_notes ? ` Release notes: ${errObj.release_notes}` : "";
+      return `${code}${msg}${notes} (0 quota/payment charged. Ask the user for confirmation, then run \`${cmd}\` and re-read SKILL.md.)`;
+    }
     return `${code}${msg}`;
   } catch {
     return text || `HTTP ${resp.status}`;
@@ -218,14 +303,23 @@ async function parseErrorResponse(resp) {
  * Fetch & filter KOL catalog from https://api.di.xyz/v1/ask/kols.
  * Matches English track_id / track_en, Chinese track, handle, display_name, and profile.
  */
-export async function listKols({ track = "", limit = 30, apiBase = DEFAULT_API_BASE } = {}) {
+export async function listKols({
+  track = "",
+  limit = 30,
+  apiBase = DEFAULT_API_BASE,
+  clientSurface = "skill",
+} = {}) {
   const base = apiBase.replace(/\/+$/, "");
   const resp = await fetch(`${base}/v1/ask/kols`, {
-    headers: { Accept: "application/json" },
+    headers: {
+      Accept: "application/json",
+      "X-DI-Client": buildClientHeader(clientSurface),
+    },
   });
   if (!resp.ok) {
     throw new Error(`GET /v1/ask/kols failed (HTTP ${resp.status}): ${await parseErrorResponse(resp)}`);
   }
+  const updateNotice = inspectVersionHeaders(resp);
   const body = await resp.json();
   const all = Array.isArray(body.data) ? body.data : [];
   let items = all;
@@ -240,12 +334,14 @@ export async function listKols({ track = "", limit = 30, apiBase = DEFAULT_API_B
     });
   }
   const cap = Math.max(1, Math.min(250, Number(limit || 30)));
-  return {
+  const out = {
     totalAvailable: all.length,
     matched: items.length,
     returned: Math.min(cap, items.length),
     kols: items.slice(0, cap),
   };
+  if (updateNotice) out.updateNotice = updateNotice;
+  return out;
 }
 
 /**
@@ -411,6 +507,7 @@ export async function runWithApiKey({
   silent = false,
   onEvent = null,
   apiBase = DEFAULT_API_BASE,
+  clientSurface = "skill",
 }) {
   const q = String(question || "").trim();
   if (!q) throw new Error("question is required");
@@ -418,7 +515,7 @@ export async function runWithApiKey({
   const key = sandbox ? PUBLIC_SANDBOX_KEY : String(apiKey || process.env.DI_API_KEY || "").trim();
   if (!key) {
     throw new Error(
-      "DI_API_KEY is not set. Pass `--sandbox` for a free instant tryout, set `DI_API_KEY`, or use `preview`/`execute` for keyless x402 ($0.01 U on BSC)."
+      "DI_API_KEY is not set. Pass `--sandbox` for a free instant tryout, set `DI_API_KEY`, or use `preview`/`execute` for keyless x402 pay-per-run on BSC."
     );
   }
 
@@ -435,6 +532,7 @@ export async function runWithApiKey({
     "Content-Type": "application/json",
     Authorization: `Bearer ${key}`,
     Accept: stream ? "text/event-stream" : "application/json",
+    "X-DI-Client": buildClientHeader(clientSurface),
   };
   if (idempotencyKey && !sandbox) {
     headers["Idempotency-Key"] = idempotencyKey;
@@ -448,13 +546,20 @@ export async function runWithApiKey({
   if (!resp.ok) {
     throw new Error(`POST /v1/ask/runs failed (HTTP ${resp.status}): ${await parseErrorResponse(resp)}`);
   }
+  const updateNotice = inspectVersionHeaders(resp);
 
   const ctype = (resp.headers.get("content-type") || "").toLowerCase();
+  let out;
   if (ctype.includes("text/event-stream")) {
-    return await consumeSSEStream(resp, { lang: resolvedLang, silent, onEvent });
+    out = await consumeSSEStream(resp, { lang: resolvedLang, silent, onEvent });
+  } else {
+    const body = await resp.json();
+    out = body.data || body;
   }
-  const body = await resp.json();
-  return body.data;
+  if (updateNotice && out && typeof out === "object") {
+    out.updateNotice = updateNotice;
+  }
+  return out;
 }
 
 /**
@@ -466,17 +571,11 @@ export async function previewX402Payment({
   lang,
   idempotencyKey = randomUUID(),
   apiBase = DEFAULT_API_BASE,
+  clientSurface = "skill",
 }) {
   const q = String(question || "").trim();
   if (!q) throw new Error("question is required");
   if (!UUID_RE.test(idempotencyKey)) throw new Error("Invalid idempotencyKey UUID format");
-
-  const walletStatus = runBaw(["wallet", "status"]);
-  if (walletStatus?.status !== "CONNECTED") {
-    throw new Error(
-      "Binance Agentic Wallet is not connected. Sign in with `baw auth signin --json`, or use `--sandbox` / `DI_API_KEY` without a wallet."
-    );
-  }
 
   const base = apiBase.replace(/\/+$/, "");
   const payload = {
@@ -487,18 +586,27 @@ export async function previewX402Payment({
   const kolHandles = parseKols(kols);
   if (kolHandles.length > 0) payload.kol_handles = kolHandles;
 
+  // Probe server first so HTTP 426 CLIENT_UPGRADE_REQUIRED or cached idempotent 200 surfaces cleanly
+  // before requiring a local wallet binary.
   const resp = await fetch(`${base}/v1/x402/runs`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
       "Idempotency-Key": idempotencyKey,
+      "X-DI-Client": buildClientHeader(clientSurface),
     },
     body: JSON.stringify(payload),
   });
 
+  const updateNotice = inspectVersionHeaders(resp);
   if (resp.status === 200) {
     const cached = await resp.json();
-    return { alreadyPaid: true, idempotencyKey, ...cached };
+    return {
+      alreadyPaid: true,
+      idempotencyKey,
+      ...(updateNotice ? { updateNotice } : {}),
+      ...cached,
+    };
   }
   if (resp.status !== 402) {
     throw new Error(`Expected HTTP 402 challenge, received HTTP ${resp.status}: ${await parseErrorResponse(resp)}`);
@@ -514,6 +622,13 @@ export async function previewX402Payment({
     parsedRequirements = null;
   }
 
+  const walletStatus = runBaw(["wallet", "status"]);
+  if (walletStatus?.status !== "CONNECTED") {
+    throw new Error(
+      "Binance Agentic Wallet (`baw`) is not connected (or session expired). Sign in via `baw auth signin --json` and scan in the Binance App, or use `--sandbox` / `DI_API_KEY` without a wallet."
+    );
+  }
+
   const preview = runBaw(["x402-payment", "preview", "--paymentRequirements", reqInput]);
   for (const opt of preview.options || []) {
     if (opt.originalAccept && opt.payTo && opt.tokenAddress) {
@@ -526,14 +641,16 @@ export async function previewX402Payment({
     }
   }
 
-  return {
+  const out = {
     alreadyPaid: false,
     idempotencyKey,
     resourceUrl: parsedRequirements?.resource?.url || `${base}/v1/x402/runs`,
-    priceUsd: parsedRequirements?.priceUsd || "0.01",
+    priceUsd: parsedRequirements?.priceUsd || null,
     paymentId: preview.paymentId,
     options: preview.options,
   };
+  if (updateNotice) out.updateNotice = updateNotice;
+  return out;
 }
 
 /**
@@ -551,6 +668,7 @@ export async function executeX402Roundtable({
   onEvent = null,
   onProgress = null,
   apiBase = DEFAULT_API_BASE,
+  clientSurface = "skill",
 }) {
   const q = String(question || "").trim();
   if (!q) throw new Error("question is required");
@@ -618,6 +736,7 @@ export async function executeX402Roundtable({
       "Content-Type": "application/json",
       Accept: stream ? "text/event-stream" : "application/json",
       "Idempotency-Key": idempotencyKey,
+      "X-DI-Client": buildClientHeader(clientSurface),
       [signed.paymentHeaderName || "PAYMENT-SIGNATURE"]: signed.paymentHeaderValue,
     },
     body: JSON.stringify(payload),
@@ -626,6 +745,7 @@ export async function executeX402Roundtable({
   if (!resp.ok) {
     throw new Error(`POST /v1/x402/runs failed (HTTP ${resp.status}): ${await parseErrorResponse(resp)}`);
   }
+  const updateNotice = inspectVersionHeaders(resp);
 
   const settlement = decodePaymentResponseHeader(resp.headers.get("payment-response"));
   const txHash = settlement?.transaction || settlement?.txHash || settlement?.tx_hash || null;
@@ -656,31 +776,46 @@ export async function executeX402Roundtable({
     runData = body.data || body;
   }
 
-  return {
+  const out = {
     ...runData,
     payment: settlement || (txHash ? { tx_hash: txHash } : null),
     tx_hash: txHash,
     approveTxHash: signed.approveTxHash || null,
     approveStatus,
   };
+  if (updateNotice) out.updateNotice = updateNotice;
+  return out;
 }
 
 /**
  * Fetch an existing run snapshot (x402 public receipt or API-key scoped).
  */
-export async function getRun({ runId, apiKey = "", apiBase = DEFAULT_API_BASE }) {
+export async function getRun({
+  runId,
+  apiKey = "",
+  apiBase = DEFAULT_API_BASE,
+  clientSurface = "skill",
+}) {
   const rid = String(runId || "").trim();
   if (!UUID_RE.test(rid)) throw new Error("runId must be a valid UUID");
   const base = apiBase.replace(/\/+$/, "");
   const key = String(apiKey || process.env.DI_API_KEY || "").trim();
+  const clientHdr = buildClientHeader(clientSurface);
 
   if (key) {
     const resp = await fetch(`${base}/v1/ask/runs/${rid}`, {
-      headers: { Authorization: `Bearer ${key}`, Accept: "application/json" },
+      headers: {
+        Authorization: `Bearer ${key}`,
+        Accept: "application/json",
+        "X-DI-Client": clientHdr,
+      },
     });
     if (resp.ok) {
+      const updateNotice = inspectVersionHeaders(resp);
       const body = await resp.json();
-      return body.data || body;
+      const data = body.data || body;
+      if (updateNotice && data && typeof data === "object") data.updateNotice = updateNotice;
+      return data;
     }
     if (resp.status !== 404) {
       throw new Error(`GET /v1/ask/runs/${rid} failed (HTTP ${resp.status}): ${await parseErrorResponse(resp)}`);
@@ -688,13 +823,139 @@ export async function getRun({ runId, apiKey = "", apiBase = DEFAULT_API_BASE })
   }
 
   const resp = await fetch(`${base}/v1/x402/runs/${rid}`, {
-    headers: { Accept: "application/json" },
+    headers: {
+      Accept: "application/json",
+      "X-DI-Client": clientHdr,
+    },
   });
   if (!resp.ok) {
     throw new Error(`GET /v1/x402/runs/${rid} failed (HTTP ${resp.status}): ${await parseErrorResponse(resp)}`);
   }
+  const updateNotice = inspectVersionHeaders(resp);
   const body = await resp.json();
-  return body.data || body;
+  const data = body.data || body;
+  if (updateNotice && data && typeof data === "object") data.updateNotice = updateNotice;
+  return data;
+}
+
+/**
+ * Check local skill version against live https://api.di.xyz/v1/health metadata.
+ */
+export async function checkVersionStatus({
+  apiBase = DEFAULT_API_BASE,
+  clientSurface = "skill",
+  localVersion = SKILL_VERSION,
+} = {}) {
+  const base = apiBase.replace(/\/+$/, "");
+  let health = null;
+  let hdrLatest = "";
+  let hdrMin = "";
+  let online = false;
+  try {
+    const resp = await fetch(`${base}/v1/health`, {
+      headers: {
+        Accept: "application/json",
+        "X-DI-Client": buildClientHeader(clientSurface, localVersion),
+      },
+      signal: AbortSignal.timeout(8000),
+    });
+    hdrLatest = String(resp.headers.get("x-di-skill-latest") || "").trim();
+    hdrMin = String(resp.headers.get("x-di-skill-min") || "").trim();
+    if (resp.ok) {
+      health = await resp.json();
+      online = true;
+    }
+  } catch {
+    online = false;
+  }
+
+  const latestVersion = health?.skill_latest_version || hdrLatest || null;
+  const minVersion = health?.skill_min_version || hdrMin || null;
+  const cmpLatest = latestVersion ? compareSemver(localVersion, latestVersion) : null;
+  const cmpMin = minVersion ? compareSemver(localVersion, minVersion) : null;
+
+  return {
+    localVersion,
+    latestVersion,
+    minVersion,
+    updateAvailable: cmpLatest !== null && cmpLatest < 0,
+    upgradeRequired: cmpMin !== null && cmpMin < 0,
+    upgradeCommand: UPGRADE_COMMAND,
+    online,
+    apiVersion: health?.version || null,
+    x402Enabled: typeof health?.x402_enabled === "boolean" ? health.x402_enabled : null,
+    x402PriceUsd: health?.x402_price_usd || null,
+    x402Network: health?.x402_network || null,
+    personasCount: health?.personas_count || null,
+    factsAsOf: health?.facts_as_of || null,
+  };
+}
+
+/**
+ * Explicit user-confirmed skill upgrade helper.
+ * Never mutates disk unless `yes === true`.
+ */
+export async function upgradeSkill({ yes = false, apiBase = DEFAULT_API_BASE } = {}) {
+  const status = await checkVersionStatus({ apiBase });
+  const isGitRepoClone =
+    existsSync(join(REPO_ROOT, ".git")) && existsSync(join(REPO_ROOT, "mcp", "server.mjs"));
+
+  if (!yes) {
+    return {
+      upgraded: false,
+      confirmRequired: true,
+      installKind: isGitRepoClone ? "git-clone" : "npx-skills",
+      ...status,
+      message:
+        "Ask the user for explicit confirmation before upgrading, then run `di-roundtable.mjs upgrade --yes`.",
+    };
+  }
+
+  const isWin = process.platform === "win32";
+  const pathSep = isWin ? ";" : ":";
+  const extraPaths = isWin ? [] : ["/opt/homebrew/bin", "/usr/local/bin"];
+  const env = {
+    ...process.env,
+    PATH: [process.env.PATH || "", ...extraPaths].filter(Boolean).join(pathSep),
+  };
+
+  if (isGitRepoClone) {
+    const out = execFileSync("git", ["-C", REPO_ROOT, "pull", "--ff-only"], {
+      env,
+      encoding: "utf8",
+      windowsHide: true,
+    }).trim();
+    const afterVer = readLocalSkillVersion();
+    return {
+      upgraded: true,
+      method: "git pull --ff-only",
+      previousVersion: status.localVersion,
+      currentVersion: afterVer,
+      output: out,
+      instruction: "Re-read SKILL.md before continuing.",
+    };
+  }
+
+  const npxCmd = isWin ? "npx.cmd" : "npx";
+  const out = execFileSync(
+    npxCmd,
+    ["--yes", "skills", "add", SKILL_REPO_SLUG, "--skill", "di-roundtable", "-g", "-y"],
+    {
+      env,
+      encoding: "utf8",
+      windowsHide: true,
+      maxBuffer: 10 * 1024 * 1024,
+    }
+  ).trim();
+  const afterVer = readLocalSkillVersion();
+  return {
+    upgraded: true,
+    method: UPGRADE_COMMAND,
+    previousVersion: status.localVersion,
+    currentVersion: afterVer,
+    output: out,
+    instruction: "Re-read SKILL.md before continuing.",
+  };
 }
 
 function formatSummaryBanner(data) {
@@ -712,6 +973,9 @@ function formatSummaryBanner(data) {
   if (data.sandbox) lines.push(`  Mode:         sandbox (di_test_public)`);
   lines.push("══════════════════════════════════════════════════════════════", "");
   if (data.markdown) lines.push(data.markdown, "");
+  if (data.updateNotice) {
+    lines.push(formatUpdateNoticeLine(data.updateNotice, data.lang), "");
+  }
   return lines.join("\n");
 }
 
@@ -795,8 +1059,18 @@ if (isMain) {
         process.stdout.write(JSON.stringify({ success: true, ...data }, null, 2) + "\n");
         break;
       }
+      case "version": {
+        const res = await checkVersionStatus({ apiBase });
+        process.stdout.write(JSON.stringify({ success: true, ...res }, null, 2) + "\n");
+        break;
+      }
+      case "upgrade": {
+        const res = await upgradeSkill({ yes: opts.yes === "true", apiBase });
+        process.stdout.write(JSON.stringify({ success: true, ...res }, null, 2) + "\n");
+        break;
+      }
       default:
-        fail("Usage: di-roundtable.mjs <kols|run|preview|execute|status> [options]");
+        fail("Usage: di-roundtable.mjs <kols|run|preview|execute|status|version|upgrade> [options]");
     }
   })().catch((err) => fail(err?.message || String(err)));
 }

@@ -1,8 +1,8 @@
 {
   "name": "di-roundtable",
   "displayName": "DI Roundtable (Ask DI)",
-  "version": "0.1.0",
-  "description": "Multi-KOL AI roundtable simulation powered by api.di.xyz — supports instant sandbox tryout, DI API keys, and keyless x402 micropayments (0.01 U on BSC via Binance Agentic Wallet).",
+  "version": "0.1.1",
+  "description": "Multi-KOL AI roundtable simulation powered by api.di.xyz — supports instant sandbox tryout, DI API keys, and keyless x402 micropayments on BSC via Binance Agentic Wallet.",
   "author": {
     "name": "Decentralized Intelligence LTD",
     "url": "https://di.xyz"

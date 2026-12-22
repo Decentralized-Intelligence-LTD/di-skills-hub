@@ -1,4 +1,4 @@
-# DI Skills Hub — Ask DI Multi-KOL Roundtable (`v0.1.0`)
+# DI Skills Hub — Ask DI Multi-KOL Roundtable (`v0.1.1`)
 
 Official AI Agent Skill & lightweight stdio MCP Server for **[Decentralized Intelligence (api.di.xyz)](https://docs.di.xyz)**.
 
@@ -8,16 +8,23 @@ Run a **3-KOL, 2-round roundtable simulation** directly inside your AI coding or
 - **3 flexible access modes**:
   1. **Instant Sandbox (`--sandbox`)** — Try immediately with zero API key and zero wallet (`di_test_public`)
   2. **DI API Key (`DI_API_KEY`)** — Live deduction via `POST https://api.di.xyz/v1/ask/runs` ([API Docs](https://docs.di.xyz))
-  3. **Keyless x402 Pay-Per-Run (`0.01 U` on BSC)** — Gas-sponsored on-chain micropayment via [Binance Agentic Wallet (`baw`)](https://github.com/binance/binance-skills-hub) with mandatory two-step `preview → confirm → execute` guardrails
+  3. **Keyless x402 Pay-Per-Run (BSC `eip155:56`)** — Gas-sponsored on-chain micropayment via [Binance Agentic Wallet (`baw`)](https://github.com/binance/binance-skills-hub) with mandatory two-step `preview → confirm → execute` guardrails (live price quoted dynamically by `api.di.xyz`, default `0.01 U`)
+- **Zero-RTT Version Negotiation & Zero-Charge `HTTP 426` Protection**:
+  - Automatically sends `X-DI-Client` and inspects `X-DI-Skill-Latest` / `X-DI-Skill-Min` response headers
+  - Non-intrusive footer tip on minor updates; zero-charge pre-billing `HTTP 426` gate + user-confirmed `upgrade --yes` on breaking protocol upgrades
 
 ---
 
-## 1. Install as an Agent Skill (Recommended)
+## 1. Install or Upgrade as an Agent Skill (Recommended)
 
 Works with **Claude Code, Codex, Antigravity, Cursor, VS Code, Windsurf, OpenClaw**, and other Agent Skill hosts (macOS / Windows / Linux):
 
 ```bash
+# First-time install
 npx skills add Decentralized-Intelligence-LTD/di-skills-hub --skill di-roundtable -g
+
+# Upgrade to latest release anytime
+npx skills add Decentralized-Intelligence-LTD/di-skills-hub --skill di-roundtable -g -y
 ```
 
 > **Optional (only if using x402 pay-per-run without an API key)**:
@@ -25,7 +32,7 @@ npx skills add Decentralized-Intelligence-LTD/di-skills-hub --skill di-roundtabl
 > npx skills add binance/binance-skills-hub --skill binance-agentic-wallet -g
 > npm install -g @binance/agentic-wallet
 > ```
-> Then tell your AI: `Sign in to my Agentic Wallet` and approve in the Binance App (requires ≥ `0.01` `USDT`/`USDC`/`U` on BNB Smart Chain; gas is sponsored).
+> Then tell your AI: `Sign in to my Agentic Wallet` and approve in the Binance App (holds `USDT`/`USDC`/`U` on BNB Smart Chain; gas is sponsored).
 
 ### Example Prompts
 
@@ -68,16 +75,17 @@ Add `di-roundtable` to your client's `mcpServers` config:
 |---|---|---|
 | `di_list_kols` | Free | Search 239 KOLs by English `track_id` (`macro`, `ai_tech`, `defi_rwa`, `trading`, …), Chinese track, handle, or profile |
 | `di_run_roundtable` | API Key / Free Sandbox | Run a roundtable via `DI_API_KEY` or `sandbox: true` with real-time `notifications/progress` |
-| `di_preview_x402_payment` | Free | Step 1 of x402: fetch `api.di.xyz` 402 quote & verify `payTo` / token contract via `baw` |
-| `di_execute_x402_roundtable` | `0.01 U` (BSC) | Step 2 of x402 (after explicit user confirmation): settle via `baw`, stream progress, return full Markdown report |
+| `di_preview_x402_payment` | Free | Step 1 of x402: fetch `api.di.xyz` live 402 quote & verify `payTo` / token contract via `baw` |
+| `di_execute_x402_roundtable` | Live x402 (BSC) | Step 2 of x402 (after explicit user confirmation): settle via `baw`, stream progress, return full Markdown report |
 | `di_get_run` | Free | Fetch an existing completed run by `runId` |
 
 ---
 
-## 3. Repository Layout
+## 3. Repository Layout & Verification
 
-- [`skills/di-roundtable/SKILL.md`](skills/di-roundtable/SKILL.md) — Agent Skill instructions & x402 confirmation guardrails
-- [`skills/di-roundtable/scripts/di-roundtable.mjs`](skills/di-roundtable/scripts/di-roundtable.mjs) — Zero-dependency CLI & shared `api.di.xyz` client (`kols` / `run` / `preview` / `execute` / `status`)
+- [`skills/di-roundtable/SKILL.md`](skills/di-roundtable/SKILL.md) — Agent Skill instructions, x402 confirmation guardrails, and version upgrade policy
+- [`skills/di-roundtable/scripts/di-roundtable.mjs`](skills/di-roundtable/scripts/di-roundtable.mjs) — Zero-dependency CLI & shared `api.di.xyz` client (`kols` / `run` / `preview` / `execute` / `status` / `version` / `upgrade`)
 - [`mcp/server.mjs`](mcp/server.mjs) — Lightweight stdio MCP server (newline & `Content-Length` JSON-RPC framing)
+- [`tests/smoke.test.mjs`](tests/smoke.test.mjs) — Zero-dependency contract test suite (`node --test tests/smoke.test.mjs`)
 - [`plugin.json`](plugin.json) & [`mcp_config.json`](mcp_config.json) — Plugin manifest & MCP entry
 - [`LICENSE`](LICENSE) — MIT License

@@ -7,13 +7,15 @@
  *   - di_list_kols              (free KOL & track search — supports EN/ZH track IDs & keywords)
  *   - di_run_roundtable         (direct run via DI_API_KEY env OR sandbox=true zero-wallet tryout)
  *   - di_preview_x402_payment   (Step 1 of x402: free quote & anti-tamper verification via `baw`)
- *   - di_execute_x402_roundtable(Step 2 of x402: settle $0.01 U via `baw` & return full Markdown report)
+ *   - di_execute_x402_roundtable(Step 2 of x402: settle via `baw` & return full Markdown report)
  *   - di_get_run                (fetch a completed run by runId)
  */
 
 import {
   DEFAULT_API_BASE,
+  SKILL_VERSION,
   executeX402Roundtable,
+  formatUpdateNoticeLine,
   getRun,
   listKols,
   parseKols,
@@ -59,7 +61,7 @@ const TOOLS = [
   {
     name: "di_preview_x402_payment",
     description:
-      "Step 1 of 2 (x402 pay-per-run, no charge): Preview the $0.01 U (BSC eip155:56) x402 payment via Binance Agentic Wallet (`baw`). Always display resourceUrl, payTo, amount, tokenSymbol, tokenAddress, and needApproveFirst and wait for explicit user confirmation before calling di_execute_x402_roundtable.",
+      "Step 1 of 2 (x402 pay-per-run, no charge): Preview the live x402 payment quote on BNB Smart Chain (eip155:56) via Binance Agentic Wallet (`baw`). Always display resourceUrl, payTo, amount/priceUsd, tokenSymbol, tokenAddress, and needApproveFirst and wait for explicit user confirmation before calling di_execute_x402_roundtable.",
     inputSchema: {
       type: "object",
       required: ["question"],
@@ -76,7 +78,7 @@ const TOOLS = [
   {
     name: "di_execute_x402_roundtable",
     description:
-      "Step 2 of 2 (call ONLY after explicit user confirmation): Sign & settle $0.01 U via `baw`, stream progress updates, and return the full structured Markdown intelligence report plus settlement tx_hash.",
+      "Step 2 of 2 (call ONLY after explicit user confirmation): Sign & settle x402 payment via `baw`, stream progress updates, and return the full structured Markdown intelligence report plus settlement tx_hash.",
     inputSchema: {
       type: "object",
       required: ["paymentId", "selectedIndex", "question"],
@@ -157,6 +159,7 @@ function formatRunOutput(data) {
     data.facts_as_of ? `- Facts As Of: ${data.facts_as_of}` : null,
     data.tx_hash ? `- Settlement Tx: \`${data.tx_hash}\`` : null,
     data.sandbox ? `- Mode: Sandbox (\`di_test_public\`)` : null,
+    data.updateNotice ? `- ${formatUpdateNoticeLine(data.updateNotice, data.lang)}` : null,
   ].filter(Boolean);
 
   const body = data.markdown || JSON.stringify(data.report || data, null, 2);
@@ -167,7 +170,12 @@ async function handleToolCall(name, args = {}, meta = {}) {
   const progressToken = meta?.progressToken;
 
   if (name === "di_list_kols") {
-    const res = await listKols({ track: args.track, limit: args.limit, apiBase: DEFAULT_API_BASE });
+    const res = await listKols({
+      track: args.track,
+      limit: args.limit,
+      apiBase: DEFAULT_API_BASE,
+      clientSurface: "mcp",
+    });
     return {
       content: [{ type: "text", text: JSON.stringify(res, null, 2) }],
     };
@@ -184,6 +192,7 @@ async function handleToolCall(name, args = {}, meta = {}) {
       silent: true,
       onEvent: makeSSEProgressReporter(progressToken, lang),
       apiBase: DEFAULT_API_BASE,
+      clientSurface: "mcp",
     });
     return {
       content: [{ type: "text", text: formatRunOutput(data) }],
@@ -196,6 +205,7 @@ async function handleToolCall(name, args = {}, meta = {}) {
       kols: parseKols(args.kols),
       lang: args.lang,
       apiBase: DEFAULT_API_BASE,
+      clientSurface: "mcp",
     });
     return {
       content: [{ type: "text", text: JSON.stringify(preview, null, 2) }],
@@ -216,6 +226,7 @@ async function handleToolCall(name, args = {}, meta = {}) {
       onProgress: (pct, msg) => emitProgress(progressToken, pct, 100, msg),
       onEvent: makeSSEProgressReporter(progressToken, lang),
       apiBase: DEFAULT_API_BASE,
+      clientSurface: "mcp",
     });
     return {
       content: [{ type: "text", text: formatRunOutput(data) }],
@@ -223,7 +234,11 @@ async function handleToolCall(name, args = {}, meta = {}) {
   }
 
   if (name === "di_get_run") {
-    const data = await getRun({ runId: args.runId, apiBase: DEFAULT_API_BASE });
+    const data = await getRun({
+      runId: args.runId,
+      apiBase: DEFAULT_API_BASE,
+      clientSurface: "mcp",
+    });
     return {
       content: [{ type: "text", text: formatRunOutput(data) }],
     };
@@ -245,7 +260,7 @@ async function handleRpc(req) {
         result: {
           protocolVersion: params?.protocolVersion || "2024-11-05",
           capabilities: { tools: {} },
-          serverInfo: { name: "di-roundtable-mcp", version: "0.1.0" },
+          serverInfo: { name: "di-roundtable-mcp", version: SKILL_VERSION },
         },
       });
       return;
@@ -301,40 +316,58 @@ function parseAndDispatch(raw) {
   }
 }
 
-let buffer = Buffer.alloc(0);
+let buf = Buffer.alloc(0);
+
 process.stdin.on("data", (chunk) => {
-  buffer = Buffer.concat([buffer, chunk]);
-  while (buffer.length > 0) {
-    // Trim leading whitespace/newlines before checking framing style
-    if (!useContentLengthFraming && (buffer[0] === 0x0a || buffer[0] === 0x0d)) {
-      buffer = buffer.subarray(1);
-      continue;
+  buf = Buffer.concat([buf, chunk]);
+  while (buf.length > 0) {
+    let start = 0;
+    while (start < buf.length && (buf[start] === 0x0d || buf[start] === 0x0a)) {
+      start++;
     }
+    if (start > 0) buf = buf.subarray(start);
+    if (buf.length === 0) break;
 
-    const sepIdx = buffer.indexOf("\r\n\r\n");
-    const altSepIdx = sepIdx === -1 ? buffer.indexOf("\n\n") : -1;
-    const headerEnd = sepIdx !== -1 ? sepIdx : altSepIdx;
-    const sepLen = sepIdx !== -1 ? 4 : 2;
-
-    if (headerEnd !== -1 && buffer.subarray(0, 15).toString("ascii").toLowerCase().startsWith("content-length:")) {
-      const headerStr = buffer.subarray(0, headerEnd).toString("utf8");
-      const m = headerStr.match(/content-length:\s*(\d+)/i);
-      if (m) {
-        useContentLengthFraming = true;
-        const bodyLen = Number(m[1]);
-        const frameEnd = headerEnd + sepLen + bodyLen;
-        if (buffer.length < frameEnd) break;
-        const bodyStr = buffer.subarray(headerEnd + sepLen, frameEnd).toString("utf8");
-        buffer = buffer.subarray(frameEnd);
-        parseAndDispatch(bodyStr);
+    const headPreview = buf.subarray(0, Math.min(buf.length, 32)).toString("ascii");
+    if (/^content-length:/i.test(headPreview)) {
+      useContentLengthFraming = true;
+      let sepIdx = buf.indexOf("\r\n\r\n");
+      let sepLen = 4;
+      if (sepIdx === -1) {
+        sepIdx = buf.indexOf("\n\n");
+        sepLen = 2;
+      }
+      if (sepIdx === -1) {
+        if (buf.length > 8192) {
+          buf = Buffer.alloc(0);
+          sendMessage({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Oversized header" } });
+        }
+        break;
+      }
+      const headerBlock = buf.subarray(0, sepIdx).toString("ascii");
+      const m = headerBlock.match(/content-length:\s*(\d+)/i);
+      if (!m) {
+        buf = buf.subarray(sepIdx + sepLen);
+        sendMessage({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Missing Content-Length" } });
         continue;
       }
+      const len = Number(m[1]);
+      if (!Number.isFinite(len) || len < 0 || len > 10 * 1024 * 1024) {
+        buf = Buffer.alloc(0);
+        sendMessage({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Invalid Content-Length" } });
+        break;
+      }
+      const totalNeeded = sepIdx + sepLen + len;
+      if (buf.length < totalNeeded) break;
+      const bodyStr = buf.subarray(sepIdx + sepLen, totalNeeded).toString("utf8");
+      buf = buf.subarray(totalNeeded);
+      parseAndDispatch(bodyStr);
+    } else {
+      const nlIdx = buf.indexOf(0x0a);
+      if (nlIdx === -1) break;
+      const line = buf.subarray(0, nlIdx).toString("utf8").trim();
+      buf = buf.subarray(nlIdx + 1);
+      if (line) parseAndDispatch(line);
     }
-
-    const nlIdx = buffer.indexOf(0x0a);
-    if (nlIdx === -1) break;
-    const line = buffer.subarray(0, nlIdx).toString("utf8").trim();
-    buffer = buffer.subarray(nlIdx + 1);
-    if (line) parseAndDispatch(line);
   }
 });

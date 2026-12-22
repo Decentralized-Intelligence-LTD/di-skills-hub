@@ -7,4 +7,4 @@
   - 三通道接入：`DI_API_KEY` 直连、`x402`（`baw` `0.01 U` BSC 两步确认微支付）、`--sandbox`（内置公开沙盒 `di_test_public` 零门槛体验）。
   - 资金安全护栏：所有 x402 扣费必须经过 `preview → 展示合约/收款地址并获用户显式确认 → execute`，且强制校验 `payTo` 与 `tokenAddress` 与 `originalAccept` 一致。
   - 严禁在未显式指定输出路径时往用户当前工作目录写入临时文件。
-- **验收门禁**：每次修改后实测 `kols --track macro`、`run --sandbox`（流式与 `--json`）、`preview` 错误/402 链路，以及 `mcp/server.mjs` JSON-RPC 握手、畸形帧容错与工具调用。
+- **验收门禁**：每次修改后跑通 `node --test tests/smoke.test.mjs`，并实测 `version`、`kols --track macro`、`run --sandbox`（流式与 `--json`）、`preview` 错误/402 链路，以及 `mcp/server.mjs` JSON-RPC 握手、畸形帧容错与工具调用。
