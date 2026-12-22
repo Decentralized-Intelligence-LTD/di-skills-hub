@@ -1,46 +1,58 @@
 ---
 name: di-roundtable
 description: |
-  Run a multi-KOL AI roundtable simulation (DI Event Engine) with real-time streaming of KOL reasoning & speeches and x402 micropayment (0.01 U on BSC via Binance Agentic Wallet `baw`), returning both a structured intelligence report in Markdown and the 1200xH DI dark-gold Intelligence Brief share card PNG.
-  Use when the user asks to simulate / deduce / roundtable a Web3, crypto, macro, DeFi, or market event ("推演", "圆桌推演", "DI 推演", "多 KOL 推演", "event engine", "roundtable simulation", "生成 DI 简报图").
+  Run a multi-KOL AI roundtable simulation on api.di.xyz (3 KOLs, 2 rounds, structured intelligence verdict in Markdown). Supports instant zero-wallet sandbox tryout (`--sandbox`), DI API keys (`DI_API_KEY`), and keyless x402 micropayments ($0.01 U on BSC via Binance Agentic Wallet `baw`).
+  Use when the user asks to simulate / deduce / roundtable a Web3, crypto, macro, DeFi, or market event ("推演", "圆桌推演", "DI 推演", "多 KOL 推演", "roundtable simulation", "Ask DI").
 metadata:
   author: decentralized-intelligence
-  version: '0.0.1'
+  version: '0.1.0'
   requires:
     bins:
       - node
-      - baw
 ---
 
 # DI Roundtable Simulation Skill (`di-roundtable`)
 
-Runs a 3-KOL two-round roundtable simulation (`decompose → round1 → round2 → StructuredReportV2`) over HTTP `x402 v2` micropayments (`0.01 USDT / USDC / U` on BNB Smart Chain `eip155:56`, gas sponsored), **streaming every KOL's live reasoning (`💭 思考推理`) and roundtable debate (`🎙️ 圆桌发言`) token-by-token**, and outputs:
+Runs a 3-KOL two-round roundtable simulation (`panel.ready → Round 1 → Round 2 → StructuredReportV2`) against **`https://api.di.xyz`** and streams the full KOL debate plus structured Markdown intelligence report (Core Judgment, KOL Positions, Consensus, Divergences, Stage Impacts, and Sources).
 
-1. **Live Streaming Roundtable Reasoning & Debate** (real-time stdout token stream + hosted dark-gold live web board `live_url`)
-2. **Structured Intelligence Report** (Markdown: Core Judgment, 3 KOL Perspectives, Consensus, Key Divergences, Stage Impacts, Catalysts, Risks & Verified Sources)
-3. **DI Intelligence Brief Share Image** (`1200×H` dark-gold PNG card — both hosted HTTPS URL and saved local `.png` file)
+Locate `scripts/di-roundtable.mjs` relative to this `SKILL.md` directory (`<SKILL_DIR>/scripts/di-roundtable.mjs`). Requires only **Node.js ≥ 18** (zero npm dependencies).
 
 ---
 
-## Prerequisites
+## Choose the Right Access Mode
 
-1. **Node.js ≥ 18** (`node -v`, works on macOS, Windows, and Linux)
-2. **Binance Agentic Wallet CLI (`baw`)** installed and signed in (`baw wallet status --json` → `CONNECTED`), holding at least `0.01` `USDT`, `USDC`, or `U` on **BSC (`eip155:56`)**.
-   - If `baw` is not installed yet:
-     ```bash
-     npx skills add binance/binance-skills-hub --skill binance-agentic-wallet -g
-     npm install -g @binance/agentic-wallet
-     ```
+Check what the user has available and pick the simplest path:
+
+1. **Instant Tryout (Zero Key, Zero Wallet)** — Use `--sandbox` (powered by built-in public key `di_test_public`, deterministic fast demo, zero cost).
+2. **DI API Key (`DI_API_KEY` env var set)** — Run directly with `run` (live multi-KOL reasoning via `POST https://api.di.xyz/v1/ask/runs`).
+3. **Pay-Per-Run via x402 (`$0.01 U` on BSC, no API key needed)** — Uses Binance Agentic Wallet CLI (`baw`) in a mandatory two-step `preview → user confirm → execute` workflow against `POST https://api.di.xyz/v1/x402/runs`.
+
+> If the `di-roundtable` MCP server is connected, you may call the matching MCP tools (`di_list_kols`, `di_run_roundtable`, `di_preview_x402_payment`, `di_execute_x402_roundtable`, `di_get_run`) directly with the exact same confirmation rules below.
 
 ---
 
-## Two-Step Paid Streaming Simulation Workflow
+## Path A: Direct Run (API Key or Free Sandbox)
 
-Locate `scripts/di-roundtable.mjs` relative to this `SKILL.md` file directory (`<SKILL_DIR>/scripts/di-roundtable.mjs`).
+```bash
+# Live run using DI_API_KEY environment variable
+node "<SKILL_DIR>/scripts/di-roundtable.mjs" run \
+  --question "<user question>" \
+  [--kols "handle1,handle2,handle3"] \
+  [--lang zh|en]
 
-> **Tip for MCP App UI hosts (Antigravity / VS Code)**: If the `di-roundtable` MCP server is connected (`di_start_live_card` / `di_execute_roundtable`), prefer calling **`di_start_live_card`** after confirmation so the inline `ui://di-roundtable/live.html` card renders directly inside the chat bubble and streams every KOL's reasoning, debate, and final PNG card live on screen! Otherwise use the CLI commands below.
+# Free instant sandbox tryout (no API key or wallet needed)
+node "<SKILL_DIR>/scripts/di-roundtable.mjs" run --sandbox \
+  --question "<user question>" \
+  [--lang zh|en]
+```
 
-### Step 1: Preview x402 Payment (No charge, no signature)
+---
+
+## Path B: Keyless x402 Pay-Per-Run (`$0.01 U` on BSC via `baw`)
+
+Requires `baw` installed (`npm install -g @binance/agentic-wallet`) and signed in (`baw wallet status --json` → `CONNECTED`) with at least `0.01` `USDT`, `USDC`, or `U` on BNB Smart Chain (`eip155:56`, gas sponsored).
+
+### Step 1: Preview x402 Payment (Free, no signature)
 
 ```bash
 node "<SKILL_DIR>/scripts/di-roundtable.mjs" preview \
@@ -49,19 +61,17 @@ node "<SKILL_DIR>/scripts/di-roundtable.mjs" preview \
   [--lang zh|en]
 ```
 
-### Step 2: Show Payment Details & Get Explicit User Confirmation
+### Step 2: Show Payment Details & Wait for Explicit User Confirmation
 
 Before signing or paying, **always show the user** and wait for a clear affirmative confirmation (`"yes"`, `"confirm"`, `"确认"`), unless the user explicitly instructed to skip confirmation in their own message:
 
-- **Resource URL**: `https://api.eurybia.xyz/v1/x402/runs`
+- **Resource URL**: `https://api.di.xyz/v1/x402/runs`
 - **Network**: BNB Smart Chain (`eip155:56`)
-- **Amount**: `0.01` + token symbol + **full token contract address** (e.g. `0.01 USDT` `0x55d398326f99059fF775485246999027B3197955`, raw units `10000000000000000`)
-- **Recipient (`payTo`)**: full `0x...` address from the option
+- **Amount & Token**: `0.01` + token symbol + **full token contract address**
+- **Recipient (`payTo`)**: full `0x...` address from the selected option
 - **Permit2 Approval**: whether a one-time gas-sponsored Permit2 approval transaction will be sent (`needApproveFirst`)
 
-### Step 3: Execute with Real-Time Token Streaming
-
-Once confirmed, run `execute` **without** `--json` so live `[💭 思考推理]` and `[🎙️ 圆桌发言]` tokens stream unbuffered to the terminal/tool output in real time (pass `--open-live` in desktop GUI environments like Doubao / WorkBuddy if the host hides terminal stdout, so the live dark-gold browser board pops open automatically):
+### Step 3: Execute & Stream Roundtable
 
 ```bash
 node "<SKILL_DIR>/scripts/di-roundtable.mjs" execute \
@@ -70,27 +80,17 @@ node "<SKILL_DIR>/scripts/di-roundtable.mjs" execute \
   --idempotency-key "<idempotencyKey>" \
   --question "<exact same question>" \
   [--kols "handle1,handle2,handle3"] \
-  [--lang zh|en] \
-  [--out-image "./di-brief.png"] \
-  [--open-live]
+  [--lang zh|en]
 ```
-
-### Step 4: Present Final Report & Share Image
-
-1. Present the final structured **Markdown** intelligence report in your reply.
-2. Embed / link the DI Intelligence Brief share image (`Share Image URL` + local saved `Local PNG File`), the `Live Viewer URL`, and the BSC settlement `txHash`.
 
 ---
 
-## Additional Commands
+## Additional Free Commands
 
 ```bash
-# Browse 239 KOL personas & tracks (free)
-node "<SKILL_DIR>/scripts/di-roundtable.mjs" kols [--track "<track>"] [--limit 30]
+# Browse 239 KOL personas & tracks (supports EN/ZH tracks: macro, ai_tech, defi_rwa, trading, etc.)
+node "<SKILL_DIR>/scripts/di-roundtable.mjs" kols [--track "<keyword>"] [--limit 30]
 
-# Stream / replay an active or completed run live in terminal (free)
-node "<SKILL_DIR>/scripts/di-roundtable.mjs" stream --run-id "<run_id>" [--out-image "./di-brief.png"]
-
-# Fetch JSON snapshot & PNG of a paid run (free)
-node "<SKILL_DIR>/scripts/di-roundtable.mjs" status --run-id "<run_id>" [--out-image "./di-brief.png"]
+# Fetch an existing completed run by UUID
+node "<SKILL_DIR>/scripts/di-roundtable.mjs" status --run-id "<run_id>"
 ```

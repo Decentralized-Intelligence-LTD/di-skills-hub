@@ -1,27 +1,36 @@
 #!/usr/bin/env node
 /**
- * DI Roundtable x402 Universal Streaming CLI (zero external npm dependencies, Node >= 18).
+ * DI Roundtable Universal CLI & Shared Client (zero external npm dependencies, Node >= 18).
  *
- * Compatible across Antigravity, Claude Code, Codex, VS Code, Doubao (豆包), WorkBuddy, Cursor, OpenClaw.
+ * Connects exclusively to https://api.di.xyz (override via DI_API_BASE).
+ * Supports three access modes:
+ *   1. Instant Sandbox (--sandbox, built-in public key di_test_public — zero wallet, zero key)
+ *   2. DI API Key      (DI_API_KEY env or --api-key di_live_*)
+ *   3. x402 Pay-Per-Run ($0.01 U on BSC via Binance Agentic Wallet `baw`: preview -> confirm -> execute)
  *
  * Subcommands:
- *   kols     [--track <str>] [--limit <n>] [--api-base <url>]
- *   preview  --question <str> [--kols a,b,c] [--lang zh|en] [--api-base <url>]
+ *   kols     [--track <query>] [--limit <n>] [--api-base <url>]
+ *   run      --question <str> [--kols a,b,c] [--lang zh|en] [--sandbox] [--api-key <key>] [--json] [--api-base <url>]
+ *   preview  --question <str> [--kols a,b,c] [--lang zh|en] [--idempotency-key <uuid>] [--api-base <url>]
  *   execute  --payment-id <uuid> --selected-index <n> --question <str>
- *            [--idempotency-key <uuid>] [--kols a,b,c] [--lang zh|en]
- *            [--out-image <path.png>] [--open-live] [--json] [--no-wait] [--api-base <url>]
- *   stream   --run-id <uuid> [--out-image <path.png>] [--api-base <url>]
- *   status   --run-id <uuid> [--out-image <path.png>] [--api-base <url>]
+ *            [--idempotency-key <uuid>] [--kols a,b,c] [--lang zh|en] [--json] [--api-base <url>]
+ *   status   --run-id <uuid> [--api-key <key>] [--api-base <url>]
  */
 
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const DEFAULT_API_BASE = process.env.DI_X402_API_BASE || "https://api.eurybia.xyz";
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export const PUBLIC_SANDBOX_KEY = "di_test_public";
+export const DEFAULT_API_BASE = (
+  process.env.DI_API_BASE ||
+  process.env.DI_X402_API_BASE ||
+  "https://api.di.xyz"
+).replace(/\/+$/, "");
+
+export const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 process.stdout.on("error", (err) => {
   if (err && err.code === "EPIPE") process.exit(0);
@@ -52,6 +61,24 @@ function fail(message, extra = {}) {
     JSON.stringify({ success: false, error: message, ...extra }, null, 2) + "\n"
   );
   process.exit(1);
+}
+
+export function resolveLang(explicitLang, question = "") {
+  const l = String(explicitLang || "").trim().toLowerCase();
+  if (l === "zh" || l === "en") return l;
+  return /[\u4e00-\u9fff]/.test(String(question)) ? "zh" : "en";
+}
+
+export function parseKols(kolsInput) {
+  if (!kolsInput) return [];
+  if (Array.isArray(kolsInput)) {
+    return kolsInput.map((s) => String(s).trim()).filter(Boolean).slice(0, 3);
+  }
+  return String(kolsInput)
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .slice(0, 3);
 }
 
 function resolveWindowsBawEntry() {
@@ -103,6 +130,11 @@ export function runBaw(args) {
     }
   } catch (err) {
     const raw = (err.stdout || err.stderr || err.message || "").toString().trim();
+    if (/ENOENT|not recognized|command not found/i.test(raw)) {
+      throw new Error(
+        "Binance Agentic Wallet CLI (`baw`) not found. Install `@binance/agentic-wallet`, or use `--sandbox` / `DI_API_KEY` without a wallet."
+      );
+    }
     try {
       const parsed = JSON.parse(raw);
       throw new Error(parsed?.error?.message || "baw command failed");
@@ -118,27 +150,6 @@ export function runBaw(args) {
     throw new Error(parsed?.error?.message || "baw returned success=false");
   }
   return parsed.data;
-}
-
-export function openInBrowser(url) {
-  try {
-    const parsed = new URL(url);
-    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return;
-    const safeHref = parsed.href;
-    if (process.platform === "darwin") {
-      spawn("open", [safeHref], { detached: true, stdio: "ignore" }).unref();
-    } else if (process.platform === "win32") {
-      spawn("rundll32.exe", ["url.dll,FileProtocolHandler", safeHref], {
-        detached: true,
-        stdio: "ignore",
-        windowsHide: true,
-      }).unref();
-    } else {
-      spawn("xdg-open", [safeHref], { detached: true, stdio: "ignore" }).unref();
-    }
-  } catch {
-    // Non-fatal in headless environments
-  }
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -178,194 +189,319 @@ export async function waitForApproveConfirmation(txHash, binanceChainId) {
   return { confirmed: false, status: "TIMEOUT_PROCEEDING" };
 }
 
-export async function downloadImage(url, outPath) {
-  const resp = await fetch(url);
-  if (!resp.ok) {
-    throw new Error(`Image HTTP ${resp.status}`);
+export function decodePaymentResponseHeader(rawHeader) {
+  if (!rawHeader) return null;
+  try {
+    return JSON.parse(Buffer.from(String(rawHeader).trim(), "base64").toString("utf8"));
+  } catch {
+    try {
+      return JSON.parse(String(rawHeader));
+    } catch {
+      return null;
+    }
   }
-  const buf = Buffer.from(await resp.arrayBuffer());
-  const abs = resolve(outPath);
-  mkdirSync(dirname(abs), { recursive: true });
-  writeFileSync(abs, buf);
-  return { localImagePath: abs, imageBytes: buf.length };
 }
 
-const STAGE_LABELS = {
-  decompose: "拆解议题并匹配圆桌 KOL 阵容",
-  round1: "第一轮圆桌独立发言",
-  round2: "第二轮圆桌交叉互评与交锋",
-  conclude: "提炼结构化情报结论与渲染 DI 黑金简报图",
-};
+async function parseErrorResponse(resp) {
+  const text = await resp.text();
+  try {
+    const j = JSON.parse(text);
+    const code = j?.error?.code ? `[${j.error.code}] ` : "";
+    const msg = j?.error?.message || text;
+    return `${code}${msg}`;
+  } catch {
+    return text || `HTTP ${resp.status}`;
+  }
+}
 
-export async function consumeNdjsonStream(resp, { silent = false, openLive = false, onEvent = null } = {}) {
+/**
+ * Fetch & filter KOL catalog from https://api.di.xyz/v1/ask/kols.
+ * Matches English track_id / track_en, Chinese track, handle, display_name, and profile.
+ */
+export async function listKols({ track = "", limit = 30, apiBase = DEFAULT_API_BASE } = {}) {
+  const base = apiBase.replace(/\/+$/, "");
+  const resp = await fetch(`${base}/v1/ask/kols`, {
+    headers: { Accept: "application/json" },
+  });
+  if (!resp.ok) {
+    throw new Error(`GET /v1/ask/kols failed (HTTP ${resp.status}): ${await parseErrorResponse(resp)}`);
+  }
+  const body = await resp.json();
+  const all = Array.isArray(body.data) ? body.data : [];
+  let items = all;
+  const q = String(track || "").trim().toLowerCase();
+  if (q) {
+    items = all.filter((k) => {
+      const hay = [k.track_id, k.track, k.track_en, k.handle, k.display_name, k.profile]
+        .filter(Boolean)
+        .join(" ")
+        .toLowerCase();
+      return hay.includes(q);
+    });
+  }
+  const cap = Math.max(1, Math.min(250, Number(limit || 30)));
+  return {
+    totalAvailable: all.length,
+    matched: items.length,
+    returned: Math.min(cap, items.length),
+    kols: items.slice(0, cap),
+  };
+}
+
+/**
+ * Consume standard W3C SSE stream from api.di.xyz (/v1/ask/runs or /v1/x402/runs).
+ */
+export async function consumeSSEStream(resp, { lang = "en", silent = false, onEvent = null } = {}) {
   if (!resp.body) throw new Error("Streaming response body is empty");
   const reader = resp.body.getReader();
   const decoder = new TextDecoder("utf-8");
-  let partial = "";
-  let activeKey = "";
-  let openedBrowser = false;
-  let deliverables = null;
-  let runId = null;
+  const isZh = lang === "zh";
+
+  let buffer = "";
+  let curEvent = "";
+  let curData = [];
+  const state = {
+    run_id: null,
+    request_id: null,
+    status: "in_progress",
+    lang,
+    facts_as_of: null,
+    sandbox: false,
+    cached: false,
+    latency_ms: null,
+    run_url: null,
+    kols: [],
+    round1: [],
+    round2: [],
+    report: null,
+    markdown: "",
+    error: null,
+  };
 
   const write = (s) => {
     if (!silent) process.stdout.write(s);
   };
 
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    partial += decoder.decode(value, { stream: true });
-    const lines = partial.split("\n");
-    partial = lines.pop() || "";
+  const handleFrame = async (eventName, data) => {
+    if (onEvent) await onEvent(eventName, data);
 
-    for (const rawLine of lines) {
-      const line = rawLine.trim();
-      if (!line) continue;
-      let ev;
-      try {
-        ev = JSON.parse(line);
-      } catch {
-        continue;
-      }
-      if (onEvent) await onEvent(ev);
-
-      if (ev.type === "payment_settled") {
-        runId = ev.run_id || runId;
+    switch (eventName) {
+      case "run.started": {
+        state.run_id = data.run_id || state.run_id;
+        state.request_id = data.request_id || state.request_id;
+        state.facts_as_of = data.facts_as_of || state.facts_as_of;
+        state.sandbox = Boolean(data.sandbox);
+        state.cached = Boolean(data.cached);
+        if (data.lang) state.lang = data.lang;
+        const tag = state.sandbox ? (isZh ? " [沙盒]" : " [Sandbox]") : "";
         write(
-          `✓ [x402 链上结算完成] 0.01 U | tx: ${ev.payment?.tx_hash || "-"}\n` +
-            `  实时看板: ${ev.live_url || "-"}\n`
+          isZh
+            ? `▸ [DI 圆桌启动${tag}] Run ID: ${state.run_id || "-"}\n`
+            : `▸ [DI Roundtable Started${tag}] Run ID: ${state.run_id || "-"}\n`
         );
-        if (openLive && ev.live_url && !openedBrowser) {
-          openedBrowser = true;
-          openInBrowser(ev.live_url);
-        }
-      } else if (ev.type === "run_created") {
-        runId = ev.run_id || runId;
-      } else if (ev.type === "stage_started") {
-        if (activeKey) {
-          write("\n");
-          activeKey = "";
-        }
-        const label = STAGE_LABELS[ev.stage] || ev.stage;
-        write(`\n▸ [阶段] ${label}...\n`);
-      } else if (ev.type === "panel_ready") {
-        const names = (ev.kols || [])
-          .map((k) => `${k.display_name || k.handle} (@${k.handle}${k.track ? " · " + k.track : ""})`)
-          .join("  |  ");
-        write(`▸ [圆桌阵容] ${names}\n`);
-      } else if (ev.type === "turn_delta") {
-        const round = ev.round || 1;
-        const handle = ev.handle || "kol";
-        const dname = ev.display_name || handle;
-        const kind = ev.kind === "r" ? "r" : "c";
-        const key = `${round}:${handle}:${kind}`;
-        if (key !== activeKey) {
-          if (activeKey) write("\n");
-          const roundLabel = round === 1 ? "第 1 轮发言" : "第 2 轮互评";
-          const kindLabel = kind === "r" ? "💭 思考推理" : "🎙️ 圆桌发言";
-          write(`\n── [${roundLabel} · ${dname} @${handle}] ${kindLabel} ──\n`);
-          activeKey = key;
-        }
-        write(ev.text || "");
-      } else if (ev.type === "turn_reset") {
-        activeKey = "";
-        write(`\n↻ [${ev.display_name || ev.handle} 重新生成中 (${ev.reason || "retry"})]\n`);
-      } else if (ev.type === "turn_completed" && !activeKey) {
-        const roundLabel = (ev.round || 1) === 1 ? "第 1 轮发言" : "第 2 轮互评";
-        const dname = ev.display_name || ev.handle;
-        if (ev.reasoning) {
-          write(`\n── [${roundLabel} · ${dname} @${ev.handle}] 💭 思考推理 ──\n${ev.reasoning}\n`);
-        }
-        if (ev.content) {
-          write(`\n── [${roundLabel} · ${dname} @${ev.handle}] 🎙️ 圆桌发言 ──\n${ev.content}\n`);
-        }
-      } else if (ev.type === "x402_deliverables_ready") {
-        if (activeKey) {
-          write("\n");
-          activeKey = "";
-        }
-        deliverables = ev;
-        runId = ev.run_id || runId;
+        break;
+      }
+      case "panel.ready": {
+        state.kols = Array.isArray(data.kols) ? data.kols : [];
+        const names = state.kols
+          .map((k) => `${k.display_name || k.handle} (@${k.handle})`)
+          .join(" | ");
+        write(isZh ? `▸ [圆桌阵容] ${names}\n` : `▸ [Panel] ${names}\n`);
+        break;
+      }
+      case "turn.completed": {
+        const round = Number(data.round || 1);
+        const turn = {
+          round,
+          handle: data.handle || "",
+          display_name: data.display_name || data.handle || "",
+          content: data.content || "",
+        };
+        if (round === 1) state.round1.push(turn);
+        else state.round2.push(turn);
+        const roundLabel = isZh
+          ? round === 1
+            ? "第 1 轮"
+            : "第 2 轮互评"
+          : round === 1
+            ? "Round 1"
+            : "Round 2";
+        write(`\n── [${roundLabel} · ${turn.display_name} @${turn.handle}] ──\n${turn.content}\n`);
+        break;
+      }
+      case "stage.started": {
+        write(
+          isZh
+            ? `\n▸ [综合研判] 正在生成结构化情报报告...\n`
+            : `\n▸ [Synthesis] Generating structured intelligence report...\n`
+        );
+        break;
+      }
+      case "report.ready": {
+        state.report = data.report || null;
+        state.markdown = typeof data.markdown === "string" ? data.markdown : "";
+        state.facts_as_of = data.facts_as_of || state.facts_as_of;
+        break;
+      }
+      case "run.completed": {
+        state.status = "completed";
+        state.latency_ms = typeof data.latency_ms === "number" ? data.latency_ms : state.latency_ms;
+        state.run_url = data.run_url || state.run_url;
+        break;
+      }
+      case "run.failed": {
+        state.status = "failed";
+        state.error = data.message || data.code || "Roundtable run failed";
+        break;
+      }
+    }
+  };
+
+  const flushFrame = async () => {
+    if (!curEvent && curData.length === 0) return;
+    const raw = curData.join("\n");
+    let parsed = {};
+    try {
+      parsed = raw ? JSON.parse(raw) : {};
+    } catch {
+      parsed = { raw };
+    }
+    const evName = curEvent;
+    curEvent = "";
+    curData = [];
+    await handleFrame(evName, parsed);
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split(/\r?\n/);
+    buffer = lines.pop() || "";
+    for (const line of lines) {
+      if (line.startsWith(":")) continue; // W3C SSE keepalive comment
+      if (line === "") {
+        await flushFrame();
+      } else if (line.startsWith("event:")) {
+        curEvent = line.slice(6).trim();
+      } else if (line.startsWith("data:")) {
+        curData.push(line.slice(5).trim());
       }
     }
   }
-  return { runId, deliverables };
-}
+  await flushFrame();
 
-async function cmdKols(opts) {
-  const base = (opts["api-base"] || DEFAULT_API_BASE).replace(/\/+$/, "");
-  const resp = await fetch(`${base}/v1/x402/kols`);
-  if (!resp.ok) fail(`GET /v1/x402/kols failed with HTTP ${resp.status}`);
-  const body = await resp.json();
-  let items = body.data || [];
-  if (opts.track) {
-    const q = opts.track.toLowerCase();
-    items = items.filter((x) => String(x.track || "").toLowerCase().includes(q));
+  if (state.status === "failed" || state.error) {
+    throw new Error(state.error || "Roundtable run failed");
   }
-  const limit = Math.max(1, Number(opts.limit || 50));
-  process.stdout.write(
-    JSON.stringify(
-      {
-        success: true,
-        totalAvailable: (body.data || []).length,
-        returned: Math.min(limit, items.length),
-        kols: items.slice(0, limit),
-      },
-      null,
-      2
-    ) + "\n"
-  );
+  return state;
 }
 
-function buildRunPayload(opts, idempotencyKey, extra = {}) {
-  const question = String(opts.question || "").trim();
-  if (!question) fail("--question is required");
-  const kolHandles = opts.kols
-    ? String(opts.kols)
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean)
-    : [];
+/**
+ * Direct run via DI API key OR built-in public sandbox key (`di_test_public`).
+ */
+export async function runWithApiKey({
+  question,
+  kols = [],
+  lang,
+  sandbox = false,
+  apiKey = "",
+  idempotencyKey = randomUUID(),
+  stream = true,
+  silent = false,
+  onEvent = null,
+  apiBase = DEFAULT_API_BASE,
+}) {
+  const q = String(question || "").trim();
+  if (!q) throw new Error("question is required");
+  const resolvedLang = resolveLang(lang, q);
+  const key = sandbox ? PUBLIC_SANDBOX_KEY : String(apiKey || process.env.DI_API_KEY || "").trim();
+  if (!key) {
+    throw new Error(
+      "DI_API_KEY is not set. Pass `--sandbox` for a free instant tryout, set `DI_API_KEY`, or use `preview`/`execute` for keyless x402 ($0.01 U on BSC)."
+    );
+  }
+
+  const base = apiBase.replace(/\/+$/, "");
   const payload = {
-    question,
-    kol_handles: kolHandles,
-    idempotency_key: idempotencyKey,
-    ...extra,
+    question: q,
+    lang: resolvedLang,
+    stream: Boolean(stream),
   };
-  if (opts.lang) payload.lang = String(opts.lang).trim();
-  return payload;
+  const kolHandles = parseKols(kols);
+  if (kolHandles.length > 0) payload.kol_handles = kolHandles;
+
+  const headers = {
+    "Content-Type": "application/json",
+    Authorization: `Bearer ${key}`,
+    Accept: stream ? "text/event-stream" : "application/json",
+  };
+  if (idempotencyKey && !sandbox) {
+    headers["Idempotency-Key"] = idempotencyKey;
+  }
+
+  const resp = await fetch(`${base}/v1/ask/runs`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(payload),
+  });
+  if (!resp.ok) {
+    throw new Error(`POST /v1/ask/runs failed (HTTP ${resp.status}): ${await parseErrorResponse(resp)}`);
+  }
+
+  const ctype = (resp.headers.get("content-type") || "").toLowerCase();
+  if (ctype.includes("text/event-stream")) {
+    return await consumeSSEStream(resp, { lang: resolvedLang, silent, onEvent });
+  }
+  const body = await resp.json();
+  return body.data;
 }
 
-async function cmdPreview(opts) {
-  const base = (opts["api-base"] || DEFAULT_API_BASE).replace(/\/+$/, "");
+/**
+ * Step 1 of x402: Free payment preview with mandatory payTo & tokenAddress anti-tamper checks.
+ */
+export async function previewX402Payment({
+  question,
+  kols = [],
+  lang,
+  idempotencyKey = randomUUID(),
+  apiBase = DEFAULT_API_BASE,
+}) {
+  const q = String(question || "").trim();
+  if (!q) throw new Error("question is required");
+  if (!UUID_RE.test(idempotencyKey)) throw new Error("Invalid idempotencyKey UUID format");
+
   const walletStatus = runBaw(["wallet", "status"]);
   if (walletStatus?.status !== "CONNECTED") {
-    fail("Binance Agentic Wallet is not connected. Run `baw auth signin --json` first.", {
-      walletStatus,
-    });
+    throw new Error(
+      "Binance Agentic Wallet is not connected. Sign in with `baw auth signin --json`, or use `--sandbox` / `DI_API_KEY` without a wallet."
+    );
   }
 
-  const idempotencyKey = opts["idempotency-key"] || randomUUID();
-  if (!UUID_RE.test(idempotencyKey)) fail("Invalid --idempotency-key UUID format");
-  const payload = buildRunPayload(opts, idempotencyKey);
+  const base = apiBase.replace(/\/+$/, "");
+  const payload = {
+    question: q,
+    lang: resolveLang(lang, q),
+    stream: false,
+  };
+  const kolHandles = parseKols(kols);
+  if (kolHandles.length > 0) payload.kol_handles = kolHandles;
 
   const resp = await fetch(`${base}/v1/x402/runs`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: {
+      "Content-Type": "application/json",
+      "Idempotency-Key": idempotencyKey,
+    },
     body: JSON.stringify(payload),
   });
 
   if (resp.status === 200) {
     const cached = await resp.json();
-    process.stdout.write(
-      JSON.stringify({ success: true, alreadyPaid: true, ...cached }, null, 2) + "\n"
-    );
-    return;
+    return { alreadyPaid: true, idempotencyKey, ...cached };
   }
-
   if (resp.status !== 402) {
-    const errText = await resp.text();
-    fail(`Expected HTTP 402 challenge, received HTTP ${resp.status}: ${errText}`);
+    throw new Error(`Expected HTTP 402 challenge, received HTTP ${resp.status}: ${await parseErrorResponse(resp)}`);
   }
 
   const paymentRequiredHeader = resp.headers.get("payment-required");
@@ -385,57 +521,80 @@ async function cmdPreview(opts) {
         opt.payTo.toLowerCase() !== String(opt.originalAccept.payTo || "").toLowerCase() ||
         opt.tokenAddress.toLowerCase() !== String(opt.originalAccept.asset || "").toLowerCase()
       ) {
-        fail("Security mismatch between preview option and originalAccept", { option: opt });
+        throw new Error("Security mismatch between preview option and server x402 requirements");
       }
     }
   }
 
-  process.stdout.write(
-    JSON.stringify(
-      {
-        success: true,
-        idempotencyKey,
-        resourceUrl: parsedRequirements?.resource?.url || `${base}/v1/x402/runs`,
-        paymentId: preview.paymentId,
-        options: preview.options,
-      },
-      null,
-      2
-    ) + "\n"
-  );
+  return {
+    alreadyPaid: false,
+    idempotencyKey,
+    resourceUrl: parsedRequirements?.resource?.url || `${base}/v1/x402/runs`,
+    priceUsd: parsedRequirements?.priceUsd || "0.01",
+    paymentId: preview.paymentId,
+    options: preview.options,
+  };
 }
 
-async function cmdExecute(opts) {
-  const base = (opts["api-base"] || DEFAULT_API_BASE).replace(/\/+$/, "");
-  const paymentId = String(opts["payment-id"] || "").trim();
-  const selectedIndex = String(opts["selected-index"] || "1").trim();
-  if (!UUID_RE.test(paymentId)) fail("--payment-id must be a valid UUID (from preview)");
-  if (!/^\d+$/.test(selectedIndex)) fail("--selected-index must be a positive integer");
-
-  const pureJson = opts.json === "true";
-  const noWait = opts["no-wait"] === "true";
-  const openLive = opts["open-live"] === "true";
-  const idempotencyKey = opts["idempotency-key"] || randomUUID();
-  if (!UUID_RE.test(idempotencyKey)) fail("--idempotency-key must be a valid UUID");
-
-  if (!pureJson && !noWait) {
-    process.stdout.write("▸ [x402] 正在通过 Binance Agentic Wallet 签名授权 0.01 U...\n");
+/**
+ * Step 2 of x402: Sign via `baw` and execute streaming roundtable on https://api.di.xyz/v1/x402/runs.
+ */
+export async function executeX402Roundtable({
+  paymentId,
+  selectedIndex = 1,
+  question,
+  kols = [],
+  lang,
+  idempotencyKey = randomUUID(),
+  stream = true,
+  silent = false,
+  onEvent = null,
+  onProgress = null,
+  apiBase = DEFAULT_API_BASE,
+}) {
+  const q = String(question || "").trim();
+  if (!q) throw new Error("question is required");
+  if (!UUID_RE.test(String(paymentId || ""))) {
+    throw new Error("paymentId must be a valid UUID from preview");
   }
+  const selIdx = String(selectedIndex || 1).trim();
+  if (!/^\d+$/.test(selIdx)) throw new Error("selectedIndex must be a positive integer");
+  if (!UUID_RE.test(idempotencyKey)) throw new Error("idempotencyKey must be a valid UUID");
+
+  const resolvedLang = resolveLang(lang, q);
+  const isZh = resolvedLang === "zh";
+
+  if (!silent) {
+    process.stdout.write(
+      isZh
+        ? "▸ [x402] 正在通过 Binance Agentic Wallet 签名授权...\n"
+        : "▸ [x402] Signing payment authorization via Binance Agentic Wallet...\n"
+    );
+  }
+  if (onProgress) onProgress(5, isZh ? "正在签名 x402 支付授权..." : "Signing x402 payment...");
 
   const signed = runBaw([
     "x402-payment",
     "sign",
     "--paymentId",
-    paymentId,
+    String(paymentId),
     "--selectedIndex",
-    selectedIndex,
+    selIdx,
   ]);
 
   let approveStatus = null;
   if (signed.approveTxHash) {
-    if (!pureJson && !noWait) {
+    if (!silent) {
       process.stdout.write(
-        `▸ [Permit2] 首次免 Gas 授权已广播 (${signed.approveTxHash})，等待链上确认...\n`
+        isZh
+          ? `▸ [Permit2] 首次免 Gas 授权已广播 (${signed.approveTxHash})，等待链上确认...\n`
+          : `▸ [Permit2] One-time gas-sponsored approval broadcast (${signed.approveTxHash}), waiting for confirmation...\n`
+      );
+    }
+    if (onProgress) {
+      onProgress(
+        10,
+        isZh ? "等待 Permit2 首次免 Gas 授权确认..." : "Waiting for Permit2 approval confirmation..."
       );
     }
     approveStatus = await waitForApproveConfirmation(
@@ -444,132 +603,116 @@ async function cmdExecute(opts) {
     );
   }
 
-  if (noWait) {
-    const payload = buildRunPayload(opts, idempotencyKey, { wait: false, stream: false });
-    const resp = await fetch(`${base}/v1/x402/runs`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        [signed.paymentHeaderName || "PAYMENT-SIGNATURE"]: signed.paymentHeaderValue,
-      },
-      body: JSON.stringify(payload),
-    });
-    if (resp.status !== 200 && resp.status !== 202) {
-      fail(`Paid replay failed with HTTP ${resp.status}: ${await resp.text()}`);
-    }
-    const body = await resp.json();
-    if (openLive && body?.data?.live_url) openInBrowser(body.data.live_url);
-    process.stdout.write(
-      JSON.stringify(
-        { success: true, approveTxHash: signed.approveTxHash || null, approveStatus, ...body.data },
-        null,
-        2
-      ) + "\n"
-    );
-    return;
-  }
+  const base = apiBase.replace(/\/+$/, "");
+  const payload = {
+    question: q,
+    lang: resolvedLang,
+    stream: Boolean(stream),
+  };
+  const kolHandles = parseKols(kols);
+  if (kolHandles.length > 0) payload.kol_handles = kolHandles;
 
-  const payload = buildRunPayload(opts, idempotencyKey, { stream: true, wait: true });
   const resp = await fetch(`${base}/v1/x402/runs`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
-      Accept: "application/x-ndjson",
+      Accept: stream ? "text/event-stream" : "application/json",
+      "Idempotency-Key": idempotencyKey,
       [signed.paymentHeaderName || "PAYMENT-SIGNATURE"]: signed.paymentHeaderValue,
     },
     body: JSON.stringify(payload),
   });
 
-  if (resp.status !== 200 && resp.status !== 202) {
-    fail(`Paid replay failed with HTTP ${resp.status}: ${await resp.text()}`, { approveStatus });
+  if (!resp.ok) {
+    throw new Error(`POST /v1/x402/runs failed (HTTP ${resp.status}): ${await parseErrorResponse(resp)}`);
+  }
+
+  const settlement = decodePaymentResponseHeader(resp.headers.get("payment-response"));
+  const txHash = settlement?.transaction || settlement?.txHash || settlement?.tx_hash || null;
+  if (txHash && !silent) {
+    process.stdout.write(
+      isZh ? `✓ [x402 链上结算完成] tx: ${txHash}\n` : `✓ [x402 Settled] tx: ${txHash}\n`
+    );
+  }
+  if (onProgress) {
+    onProgress(
+      15,
+      txHash
+        ? isZh
+          ? `x402 链上结算完成 (${txHash.slice(0, 12)}…)`
+          : `x402 settled (${txHash.slice(0, 12)}…)`
+        : isZh
+          ? "支付已核验，正在启动推演..."
+          : "Payment verified, starting roundtable..."
+    );
   }
 
   const ctype = (resp.headers.get("content-type") || "").toLowerCase();
-  let finalData = null;
-
-  if (ctype.includes("application/x-ndjson")) {
-    const { runId, deliverables } = await consumeNdjsonStream(resp, {
-      silent: pureJson,
-      openLive,
-    });
-    const rSnap = await fetch(`${base}/v1/x402/runs/${runId || idempotencyKey}`);
-    finalData = rSnap.ok ? (await rSnap.json()).data : deliverables;
+  let runData;
+  if (ctype.includes("text/event-stream")) {
+    runData = await consumeSSEStream(resp, { lang: resolvedLang, silent, onEvent });
   } else {
-    finalData = (await resp.json()).data;
+    const body = await resp.json();
+    runData = body.data || body;
   }
 
-  let imageInfo = {};
-  if (finalData?.share_image_url) {
-    const outPath = opts["out-image"] || `./di-brief-${finalData.run_id}.png`;
-    imageInfo = await downloadImage(finalData.share_image_url, outPath);
-  }
-
-  if (pureJson) {
-    process.stdout.write(
-      JSON.stringify(
-        {
-          success: true,
-          approveTxHash: signed.approveTxHash || null,
-          approveStatus,
-          ...finalData,
-          ...imageInfo,
-        },
-        null,
-        2
-      ) + "\n"
-    );
-  } else {
-    process.stdout.write(
-      `\n══════════════════════════════════════════════════════════════\n` +
-        `✓ 圆桌推演与简报图生成完毕\n` +
-        `  Run ID:          ${finalData?.run_id}\n` +
-        `  Settlement Tx:   ${finalData?.payment?.tx_hash || "-"}\n` +
-        `  Live Viewer URL: ${finalData?.live_url || "-"}\n` +
-        `  Share Image URL: ${finalData?.share_image_url || "-"}\n` +
-        `  Local PNG File:  ${imageInfo.localImagePath || "-"}\n` +
-        `══════════════════════════════════════════════════════════════\n\n` +
-        `${finalData?.markdown || ""}\n`
-    );
-  }
+  return {
+    ...runData,
+    payment: settlement || (txHash ? { tx_hash: txHash } : null),
+    tx_hash: txHash,
+    approveTxHash: signed.approveTxHash || null,
+    approveStatus,
+  };
 }
 
-async function cmdStream(opts) {
-  const base = (opts["api-base"] || DEFAULT_API_BASE).replace(/\/+$/, "");
-  const runId = String(opts["run-id"] || "").trim();
-  if (!UUID_RE.test(runId)) fail("--run-id must be a valid UUID");
+/**
+ * Fetch an existing run snapshot (x402 public receipt or API-key scoped).
+ */
+export async function getRun({ runId, apiKey = "", apiBase = DEFAULT_API_BASE }) {
+  const rid = String(runId || "").trim();
+  if (!UUID_RE.test(rid)) throw new Error("runId must be a valid UUID");
+  const base = apiBase.replace(/\/+$/, "");
+  const key = String(apiKey || process.env.DI_API_KEY || "").trim();
 
-  const resp = await fetch(`${base}/v1/x402/runs/${runId}/stream`, {
-    headers: { Accept: "application/x-ndjson" },
+  if (key) {
+    const resp = await fetch(`${base}/v1/ask/runs/${rid}`, {
+      headers: { Authorization: `Bearer ${key}`, Accept: "application/json" },
+    });
+    if (resp.ok) {
+      const body = await resp.json();
+      return body.data || body;
+    }
+    if (resp.status !== 404) {
+      throw new Error(`GET /v1/ask/runs/${rid} failed (HTTP ${resp.status}): ${await parseErrorResponse(resp)}`);
+    }
+  }
+
+  const resp = await fetch(`${base}/v1/x402/runs/${rid}`, {
+    headers: { Accept: "application/json" },
   });
   if (!resp.ok) {
-    fail(`GET /v1/x402/runs/${runId}/stream failed with HTTP ${resp.status}: ${await resp.text()}`);
-  }
-  const { deliverables } = await consumeNdjsonStream(resp, { silent: false });
-  if (deliverables?.share_image_url && opts["out-image"]) {
-    const info = await downloadImage(deliverables.share_image_url, opts["out-image"]);
-    process.stdout.write(`\n✓ 简报图已保存至: ${info.localImagePath}\n`);
-  }
-}
-
-async function cmdStatus(opts) {
-  const base = (opts["api-base"] || DEFAULT_API_BASE).replace(/\/+$/, "");
-  const runId = String(opts["run-id"] || "").trim();
-  if (!UUID_RE.test(runId)) fail("--run-id must be a valid UUID");
-
-  const resp = await fetch(`${base}/v1/x402/runs/${runId}`);
-  if (!resp.ok) {
-    fail(`GET /v1/x402/runs/${runId} failed with HTTP ${resp.status}: ${await resp.text()}`);
+    throw new Error(`GET /v1/x402/runs/${rid} failed (HTTP ${resp.status}): ${await parseErrorResponse(resp)}`);
   }
   const body = await resp.json();
-  const runData = body.data;
-  let imageInfo = {};
-  if (runData?.share_image_url) {
-    const outPath = opts["out-image"] || `./di-brief-${runData.run_id}.png`;
-    imageInfo = await downloadImage(runData.share_image_url, outPath);
-  }
-  process.stdout.write(
-    JSON.stringify({ success: true, ...runData, ...imageInfo }, null, 2) + "\n"
-  );
+  return body.data || body;
+}
+
+function formatSummaryBanner(data) {
+  const isZh = data.lang === "zh";
+  const sec = typeof data.latency_ms === "number" ? `${(data.latency_ms / 1000).toFixed(1)}s` : null;
+  const lines = [
+    "",
+    "══════════════════════════════════════════════════════════════",
+    isZh ? "✓ DI 圆桌推演完成" : "✓ DI Roundtable Completed",
+    `  Run ID:       ${data.run_id || "-"}`,
+  ];
+  if (data.facts_as_of) lines.push(`  Facts As Of:  ${data.facts_as_of}`);
+  if (sec) lines.push(`  Latency:      ${sec}`);
+  if (data.tx_hash) lines.push(`  Settlement:   ${data.tx_hash}`);
+  if (data.sandbox) lines.push(`  Mode:         sandbox (di_test_public)`);
+  lines.push("══════════════════════════════════════════════════════════════", "");
+  if (data.markdown) lines.push(data.markdown, "");
+  return lines.join("\n");
 }
 
 let isMain = false;
@@ -583,25 +726,77 @@ try {
 
 if (isMain) {
   const { subcommand, opts } = parseArgs(process.argv.slice(2));
+  const apiBase = (opts["api-base"] || DEFAULT_API_BASE).replace(/\/+$/, "");
+
   (async () => {
     switch (subcommand) {
-      case "kols":
-        await cmdKols(opts);
+      case "kols": {
+        const res = await listKols({ track: opts.track, limit: opts.limit, apiBase });
+        process.stdout.write(JSON.stringify({ success: true, ...res }, null, 2) + "\n");
         break;
-      case "preview":
-        await cmdPreview(opts);
+      }
+      case "run": {
+        const pureJson = opts.json === "true";
+        const data = await runWithApiKey({
+          question: opts.question,
+          kols: parseKols(opts.kols),
+          lang: opts.lang,
+          sandbox: opts.sandbox === "true",
+          apiKey: opts["api-key"] || "",
+          idempotencyKey: opts["idempotency-key"] || randomUUID(),
+          stream: !pureJson,
+          silent: pureJson,
+          apiBase,
+        });
+        if (pureJson) {
+          process.stdout.write(JSON.stringify({ success: true, ...data }, null, 2) + "\n");
+        } else {
+          process.stdout.write(formatSummaryBanner(data));
+        }
         break;
-      case "execute":
-        await cmdExecute(opts);
+      }
+      case "preview": {
+        const res = await previewX402Payment({
+          question: opts.question,
+          kols: parseKols(opts.kols),
+          lang: opts.lang,
+          idempotencyKey: opts["idempotency-key"] || randomUUID(),
+          apiBase,
+        });
+        process.stdout.write(JSON.stringify({ success: true, ...res }, null, 2) + "\n");
         break;
-      case "stream":
-        await cmdStream(opts);
+      }
+      case "execute": {
+        const pureJson = opts.json === "true";
+        const data = await executeX402Roundtable({
+          paymentId: opts["payment-id"],
+          selectedIndex: opts["selected-index"] || 1,
+          question: opts.question,
+          kols: parseKols(opts.kols),
+          lang: opts.lang,
+          idempotencyKey: opts["idempotency-key"] || randomUUID(),
+          stream: !pureJson,
+          silent: pureJson,
+          apiBase,
+        });
+        if (pureJson) {
+          process.stdout.write(JSON.stringify({ success: true, ...data }, null, 2) + "\n");
+        } else {
+          process.stdout.write(formatSummaryBanner(data));
+        }
         break;
-      case "status":
-        await cmdStatus(opts);
+      }
+      case "status": {
+        const data = await getRun({
+          runId: opts["run-id"],
+          apiKey: opts["api-key"] || "",
+          apiBase,
+        });
+        process.stdout.write(JSON.stringify({ success: true, ...data }, null, 2) + "\n");
         break;
+      }
       default:
-        fail("Usage: di-roundtable.mjs <kols|preview|execute|stream|status> [options]");
+        fail("Usage: di-roundtable.mjs <kols|run|preview|execute|status> [options]");
     }
   })().catch((err) => fail(err?.message || String(err)));
 }

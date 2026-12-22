@@ -1,5 +1,17 @@
 {
   "name": "di-roundtable",
-  "version": "0.0.1",
-  "description": "DI Event Engine multi-KOL AI roundtable simulation with real-time streaming & x402 micropayments via Binance Agentic Wallet."
+  "displayName": "DI Roundtable (Ask DI)",
+  "version": "0.1.0",
+  "description": "Multi-KOL AI roundtable simulation powered by api.di.xyz — supports instant sandbox tryout, DI API keys, and keyless x402 micropayments (0.01 U on BSC via Binance Agentic Wallet).",
+  "author": {
+    "name": "Decentralized Intelligence LTD",
+    "url": "https://di.xyz"
+  },
+  "homepage": "https://docs.di.xyz",
+  "repository": "https://github.com/Decentralized-Intelligence-LTD/di-skills-hub",
+  "suggestedPrompts": [
+    "Run a DI roundtable on what the Fed rate path means for BTC liquidity this quarter",
+    "Browse macro and AI KOLs available on DI Roundtable",
+    "Try a free DI sandbox roundtable on whether ETH outperforms BTC in Q3"
+  ]
 }

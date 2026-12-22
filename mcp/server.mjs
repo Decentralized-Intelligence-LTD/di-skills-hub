@@ -1,71 +1,70 @@
 #!/usr/bin/env node
 /**
- * Universal Streaming MCP Server for DI Roundtable (x402).
+ * Minimal, zero-dependency stdio MCP Server for DI Roundtable (https://api.di.xyz).
  *
- * Compatible with:
- *   - Antigravity & VS Code (SEP-1865 inline `ui://di-roundtable/live.html` live-streaming card + progress notifications)
- *   - Claude Code & Codex (real-time `notifications/progress` + `notifications/message` token stream)
- *   - Doubao (豆包) & WorkBuddy (standard stdio MCP progress stream + optional live browser dashboard + native image block)
+ * Compatible with Antigravity, Claude Desktop, Claude Code, Cursor, VS Code, Doubao, WorkBuddy.
+ * Tools:
+ *   - di_list_kols              (free KOL & track search — supports EN/ZH track IDs & keywords)
+ *   - di_run_roundtable         (direct run via DI_API_KEY env OR sandbox=true zero-wallet tryout)
+ *   - di_preview_x402_payment   (Step 1 of x402: free quote & anti-tamper verification via `baw`)
+ *   - di_execute_x402_roundtable(Step 2 of x402: settle $0.01 U via `baw` & return full Markdown report)
+ *   - di_get_run                (fetch a completed run by runId)
  */
 
-import { randomUUID } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
-
 import {
-  consumeNdjsonStream,
-  downloadImage,
-  openInBrowser,
-  runBaw,
-  waitForApproveConfirmation,
+  DEFAULT_API_BASE,
+  executeX402Roundtable,
+  getRun,
+  listKols,
+  parseKols,
+  previewX402Payment,
+  resolveLang,
+  runWithApiKey,
 } from "../skills/di-roundtable/scripts/di-roundtable.mjs";
-
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const LIVE_APP_URI = "ui://di-roundtable/live.html";
-const LIVE_APP_HTML_PATH = resolve(__dirname, "ui-live-app.html");
-const DEFAULT_API_BASE = (process.env.DI_X402_API_BASE || "https://api.eurybia.xyz").replace(/\/+$/, "");
-
-const INLINE_UI_META = {
-  ui: { resourceUri: LIVE_APP_URI },
-};
-
-const RESOURCE_META = {
-  ui: {
-    prefersBorder: true,
-    csp: {
-      connectDomains: ["https://api.eurybia.xyz"],
-      resourceDomains: ["https://api.eurybia.xyz", "https://pbs.twimg.com"],
-    },
-  },
-  "com.google.antigravity/ui": {
-    scrollable: false,
-  },
-};
 
 const TOOLS = [
   {
     name: "di_list_kols",
     description:
-      "Browse available KOL personas and tracks for DI Roundtable simulation (free, no x402 payment).",
+      "Browse available KOL personas and tracks on api.di.xyz (free). Supports English track IDs (macro, trading, ecosystems, defi_rwa, ai_tech, meme_alpha, research, onchain_security), Chinese track names, handles, and profile keywords.",
     inputSchema: {
       type: "object",
       properties: {
-        track: { type: "string", description: "Optional track filter keyword" },
+        track: { type: "string", description: "Optional track or keyword filter (e.g. 'macro', 'ai_tech', 'DeFi')" },
         limit: { type: "number", description: "Max items to return (default 30)" },
       },
     },
   },
   {
-    name: "di_preview_roundtable_payment",
+    name: "di_run_roundtable",
     description:
-      "Step 1 of 2: Preview the 0.01 U (BSC x402 v2) payment for a DI multi-KOL roundtable simulation via Binance Agentic Wallet (`baw`). Always show the returned payment details (`resourceUrl`, `payTo`, `amount`, `tokenSymbol`, `tokenAddress`, `needApproveFirst`) and obtain explicit user confirmation before executing.",
+      "Run a 3-KOL two-round roundtable simulation on api.di.xyz and return the full structured Markdown report. Uses DI_API_KEY env var when set, or set sandbox=true for a free, zero-wallet, zero-key instant tryout.",
     inputSchema: {
       type: "object",
       required: ["question"],
       properties: {
-        question: { type: "string", description: "Event or topic question to simulate" },
+        question: { type: "string", description: "Market, macro, crypto, or event question to simulate" },
+        kols: {
+          type: "string",
+          description: "Optional comma-separated list of up to 3 KOL handles (omit for smart auto-match)",
+        },
+        lang: { type: "string", enum: ["zh", "en"], description: "Output language (auto-detected if omitted)" },
+        sandbox: {
+          type: "boolean",
+          description: "Set true to run a free zero-key sandbox demo (uses built-in di_test_public)",
+        },
+      },
+    },
+  },
+  {
+    name: "di_preview_x402_payment",
+    description:
+      "Step 1 of 2 (x402 pay-per-run, no charge): Preview the $0.01 U (BSC eip155:56) x402 payment via Binance Agentic Wallet (`baw`). Always display resourceUrl, payTo, amount, tokenSymbol, tokenAddress, and needApproveFirst and wait for explicit user confirmation before calling di_execute_x402_roundtable.",
+    inputSchema: {
+      type: "object",
+      required: ["question"],
+      properties: {
+        question: { type: "string", description: "Event or market question to simulate" },
         kols: {
           type: "string",
           description: "Optional comma-separated list of up to 3 KOL handles (omit for auto-match)",
@@ -75,56 +74,30 @@ const TOOLS = [
     },
   },
   {
-    name: "di_execute_roundtable",
+    name: "di_execute_x402_roundtable",
     description:
-      "Step 2 of 2 (universal streaming — call ONLY after explicit user confirmation): Sign & settle 0.01 U via `baw`, stream real-time KOL reasoning & roundtable debate via MCP `notifications/progress` + `notifications/message`, and return the full Markdown report + DI dark-gold share brief PNG.",
-    _meta: INLINE_UI_META,
+      "Step 2 of 2 (call ONLY after explicit user confirmation): Sign & settle $0.01 U via `baw`, stream progress updates, and return the full structured Markdown intelligence report plus settlement tx_hash.",
     inputSchema: {
       type: "object",
       required: ["paymentId", "selectedIndex", "question"],
       properties: {
-        paymentId: { type: "string", description: "paymentId returned by di_preview_roundtable_payment" },
+        paymentId: { type: "string", description: "paymentId returned by di_preview_x402_payment" },
         selectedIndex: { type: "number", description: "1-based option index from preview" },
         idempotencyKey: { type: "string", description: "idempotencyKey returned by preview" },
         question: { type: "string", description: "Exact question passed to preview" },
         kols: { type: "string", description: "Optional comma-separated KOL handles matching preview" },
         lang: { type: "string", enum: ["zh", "en"] },
-        outImage: { type: "string", description: "Optional local path to save the rendered PNG" },
-        openLiveBrowser: {
-          type: "boolean",
-          description: "Set true in GUI clients that hide progress logs to pop open the live streaming web board",
-        },
       },
     },
   },
   {
-    name: "di_start_live_card",
-    description:
-      "Step 2 alternative for MCP App UI hosts (Antigravity / VS Code): Settles 0.01 U in ~2s and immediately mounts the inline `ui://di-roundtable/live.html` card inside the chat bubble to stream reasoning, speeches, and the DI brief PNG live on screen.",
-    _meta: INLINE_UI_META,
-    inputSchema: {
-      type: "object",
-      required: ["paymentId", "selectedIndex", "question"],
-      properties: {
-        paymentId: { type: "string" },
-        selectedIndex: { type: "number" },
-        idempotencyKey: { type: "string" },
-        question: { type: "string" },
-        kols: { type: "string" },
-        lang: { type: "string", enum: ["zh", "en"] },
-      },
-    },
-  },
-  {
-    name: "di_get_roundtable_run",
-    description: "Fetch or replay an existing paid DI roundtable run and its share card PNG by runId (free).",
-    _meta: INLINE_UI_META,
+    name: "di_get_run",
+    description: "Fetch an existing completed DI roundtable run by runId (free).",
     inputSchema: {
       type: "object",
       required: ["runId"],
       properties: {
-        runId: { type: "string", description: "UUID of the paid x402 run" },
-        outImage: { type: "string", description: "Optional local path to save the rendered PNG" },
+        runId: { type: "string", description: "UUID of the roundtable run" },
       },
     },
   },
@@ -143,274 +116,117 @@ function sendMessage(msg) {
 }
 
 function emitProgress(progressToken, progress, total, message) {
-  if (progressToken !== undefined && progressToken !== null) {
-    sendMessage({
-      jsonrpc: "2.0",
-      method: "notifications/progress",
-      params: { progressToken, progress, total, message },
-    });
-  }
+  if (progressToken === undefined || progressToken === null) return;
   sendMessage({
     jsonrpc: "2.0",
-    method: "notifications/message",
-    params: { level: "info", logger: "di-roundtable", data: message },
+    method: "notifications/progress",
+    params: { progressToken, progress, total, message },
   });
 }
 
-function parseKols(kolsStr) {
-  if (!kolsStr) return [];
-  return String(kolsStr)
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean);
+function makeSSEProgressReporter(progressToken, lang) {
+  const isZh = lang === "zh";
+  let completedTurns = 0;
+  return (eventName, data) => {
+    if (eventName === "panel.ready") {
+      const roster = (data.kols || []).map((k) => `${k.display_name || k.handle} (@${k.handle})`).join(" · ");
+      emitProgress(progressToken, 22, 100, isZh ? `阵容锁定：${roster}` : `Panel ready: ${roster}`);
+    } else if (eventName === "turn.completed") {
+      completedTurns += 1;
+      const pct = Math.min(82, 22 + completedTurns * 10);
+      emitProgress(
+        progressToken,
+        pct,
+        100,
+        isZh
+          ? `第 ${data.round || 1} 轮发言完成：${data.display_name || data.handle} (${completedTurns}/6)`
+          : `Round ${data.round || 1} completed: ${data.display_name || data.handle} (${completedTurns}/6)`
+      );
+    } else if (eventName === "stage.started") {
+      emitProgress(progressToken, 88, 100, isZh ? "正在汇总 DI 综合结论..." : "Synthesizing DI verdict...");
+    } else if (eventName === "run.completed") {
+      emitProgress(progressToken, 100, 100, isZh ? "圆桌推演完成" : "Roundtable completed");
+    }
+  };
 }
 
-async function signAndPreparePayment(args, progressToken) {
-  emitProgress(progressToken, 5, 100, "正在通过 Binance Agentic Wallet 签名 0.01 U x402 授权...");
-  const signed = runBaw([
-    "x402-payment",
-    "sign",
-    "--paymentId",
-    String(args.paymentId),
-    "--selectedIndex",
-    String(args.selectedIndex || 1),
-  ]);
-  let approveStatus = null;
-  if (signed.approveTxHash) {
-    emitProgress(
-      progressToken,
-      10,
-      100,
-      `首次 Permit2 免 Gas 授权已广播 (${signed.approveTxHash.slice(0, 12)}…)，等待 BSC 确认...`
-    );
-    approveStatus = await waitForApproveConfirmation(
-      signed.approveTxHash,
-      signed.binanceChainId || "56"
-    );
-  }
-  return { signed, approveStatus };
+function formatRunOutput(data) {
+  const metaLines = [
+    `---`,
+    `- Run ID: \`${data.run_id || "-"}\``,
+    data.facts_as_of ? `- Facts As Of: ${data.facts_as_of}` : null,
+    data.tx_hash ? `- Settlement Tx: \`${data.tx_hash}\`` : null,
+    data.sandbox ? `- Mode: Sandbox (\`di_test_public\`)` : null,
+  ].filter(Boolean);
+
+  const body = data.markdown || JSON.stringify(data.report || data, null, 2);
+  return `${body}\n\n${metaLines.join("\n")}`;
 }
 
 async function handleToolCall(name, args = {}, meta = {}) {
   const progressToken = meta?.progressToken;
 
   if (name === "di_list_kols") {
-    const resp = await fetch(`${DEFAULT_API_BASE}/v1/x402/kols`);
-    if (!resp.ok) throw new Error(`GET /v1/x402/kols HTTP ${resp.status}`);
-    const body = await resp.json();
-    let items = body.data || [];
-    if (args.track) {
-      const q = String(args.track).toLowerCase();
-      items = items.filter((x) => String(x.track || "").toLowerCase().includes(q));
-    }
-    const limit = Math.max(1, Number(args.limit || 30));
+    const res = await listKols({ track: args.track, limit: args.limit, apiBase: DEFAULT_API_BASE });
     return {
-      content: [
-        {
-          type: "text",
-          text: JSON.stringify(
-            { totalAvailable: (body.data || []).length, kols: items.slice(0, limit) },
-            null,
-            2
-          ),
-        },
-      ],
+      content: [{ type: "text", text: JSON.stringify(res, null, 2) }],
     };
   }
 
-  if (name === "di_preview_roundtable_payment") {
-    const st = runBaw(["wallet", "status"]);
-    if (st?.status !== "CONNECTED") {
-      throw new Error("Binance Agentic Wallet 未连接，请先执行 `baw auth signin --json`。");
-    }
-    const idempotencyKey = randomUUID();
-    const payload = {
-      question: String(args.question || "").trim(),
-      kol_handles: parseKols(args.kols),
-      idempotency_key: idempotencyKey,
-    };
-    if (args.lang) payload.lang = String(args.lang);
-
-    const resp = await fetch(`${DEFAULT_API_BASE}/v1/x402/runs`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    if (resp.status !== 402) {
-      throw new Error(`Expected HTTP 402, received HTTP ${resp.status}: ${await resp.text()}`);
-    }
-    const reqInput = resp.headers.get("payment-required") || (await resp.text());
-    const preview = runBaw(["x402-payment", "preview", "--paymentRequirements", reqInput]);
-    return {
-      content: [
-        {
-          type: "text",
-          text: JSON.stringify(
-            {
-              idempotencyKey,
-              resourceUrl: `${DEFAULT_API_BASE}/v1/x402/runs`,
-              paymentId: preview.paymentId,
-              options: preview.options,
-            },
-            null,
-            2
-          ),
-        },
-      ],
-    };
-  }
-
-  if (name === "di_start_live_card") {
-    const { signed } = await signAndPreparePayment(args, progressToken);
-    const idempotencyKey = args.idempotencyKey || randomUUID();
-    const payload = {
-      question: String(args.question || "").trim(),
-      kol_handles: parseKols(args.kols),
-      idempotency_key: idempotencyKey,
-      wait: false,
-      stream: false,
-    };
-    if (args.lang) payload.lang = String(args.lang);
-
-    const resp = await fetch(`${DEFAULT_API_BASE}/v1/x402/runs`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        [signed.paymentHeaderName || "PAYMENT-SIGNATURE"]: signed.paymentHeaderValue,
-      },
-      body: JSON.stringify(payload),
-    });
-    if (resp.status !== 200 && resp.status !== 202) {
-      throw new Error(`Paid replay failed HTTP ${resp.status}: ${await resp.text()}`);
-    }
-    const data = (await resp.json()).data;
-    return {
-      structuredContent: data,
-      content: [
-        {
-          type: "text",
-          text:
-            `已结算 0.01 U 并在对话内启动实时圆桌流式卡片。\n` +
-            `- Run ID: \`${data.run_id}\`\n` +
-            `- Settlement Tx: \`${data.payment?.tx_hash || "-"}\`\n` +
-            `- 实时直播页: ${data.live_url}\n` +
-            `- 简报图地址（完成后可读）: ${data.share_image_pending_url}`,
-        },
-      ],
-    };
-  }
-
-  if (name === "di_execute_roundtable") {
-    const { signed } = await signAndPreparePayment(args, progressToken);
-    const idempotencyKey = args.idempotencyKey || randomUUID();
-    const payload = {
-      question: String(args.question || "").trim(),
-      kol_handles: parseKols(args.kols),
-      idempotency_key: idempotencyKey,
-      wait: true,
+  if (name === "di_run_roundtable") {
+    const lang = resolveLang(args.lang, args.question);
+    const data = await runWithApiKey({
+      question: args.question,
+      kols: parseKols(args.kols),
+      lang,
+      sandbox: Boolean(args.sandbox),
       stream: true,
-    };
-    if (args.lang) payload.lang = String(args.lang);
-
-    const resp = await fetch(`${DEFAULT_API_BASE}/v1/x402/runs`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Accept: "application/x-ndjson",
-        [signed.paymentHeaderName || "PAYMENT-SIGNATURE"]: signed.paymentHeaderValue,
-      },
-      body: JSON.stringify(payload),
-    });
-    if (resp.status !== 200 && resp.status !== 202) {
-      throw new Error(`Paid replay failed HTTP ${resp.status}: ${await resp.text()}`);
-    }
-
-    let pct = 15;
-    let rollingBuf = "";
-    let lastEmitAt = 0;
-
-    const { runId, deliverables } = await consumeNdjsonStream(resp, {
       silent: true,
-      openLive: Boolean(args.openLiveBrowser),
-      onEvent: async (ev) => {
-        if (ev.type === "payment_settled") {
-          emitProgress(
-            progressToken,
-            15,
-            100,
-            `x402 结算成功 (tx: ${ev.payment?.tx_hash?.slice(0, 12)}…) | 直播: ${ev.live_url}`
-          );
-        } else if (ev.type === "stage_started") {
-          const stageMap = { decompose: 20, round1: 30, round2: 62, conclude: 88 };
-          pct = stageMap[ev.stage] || pct;
-          rollingBuf = "";
-          emitProgress(progressToken, pct, 100, `[阶段切换] ${ev.stage}`);
-        } else if (ev.type === "panel_ready") {
-          const roster = (ev.kols || []).map((k) => `${k.display_name || k.handle} (@${k.handle})`).join(" · ");
-          emitProgress(progressToken, 26, 100, `[阵容锁定] ${roster}`);
-        } else if (ev.type === "turn_delta") {
-          rollingBuf = (rollingBuf + (ev.text || "")).slice(-140);
-          const now = Date.now();
-          if (now - lastEmitAt >= 220) {
-            lastEmitAt = now;
-            pct = Math.min(86, pct + 1);
-            const tag = ev.kind === "r" ? "思考" : "发言";
-            emitProgress(
-              progressToken,
-              pct,
-              100,
-              `[R${ev.round || 1} ${ev.display_name || ev.handle} · ${tag}] ${rollingBuf.replace(/\s+/g, " ")}`
-            );
-          }
-        } else if (ev.type === "x402_deliverables_ready") {
-          emitProgress(progressToken, 98, 100, "圆桌报告与 DI 黑金简报图已生成！");
-        }
-      },
+      onEvent: makeSSEProgressReporter(progressToken, lang),
+      apiBase: DEFAULT_API_BASE,
     });
-
-    const rSnap = await fetch(`${DEFAULT_API_BASE}/v1/x402/runs/${runId || idempotencyKey}`);
-    const finalData = rSnap.ok ? (await rSnap.json()).data : deliverables;
-
-    const tempDir = args.outImage ? null : mkdtempSync(join(tmpdir(), "di-brief-"));
-    const imgPath = args.outImage ? resolve(String(args.outImage)) : join(tempDir, "brief.png");
-    try {
-      const blocks = [
-        {
-          type: "text",
-          text:
-            (finalData?.markdown || "") +
-            `\n\n---\n- Run ID: \`${finalData?.run_id}\`\n- Settlement Tx: \`${finalData?.payment?.tx_hash || "-"}\`\n- Live Stream Replay: ${finalData?.live_url || "-"}\n- Share Image URL: ${finalData?.share_image_url || "-"}`,
-        },
-      ];
-      if (finalData?.share_image_url) {
-        const dl = await downloadImage(finalData.share_image_url, imgPath);
-        const b64 = readFileSync(dl.localImagePath).toString("base64");
-        blocks.push({ type: "image", data: b64, mimeType: "image/png" });
-      }
-      return { structuredContent: finalData, content: blocks };
-    } finally {
-      if (tempDir) rmSync(tempDir, { recursive: true, force: true });
-    }
+    return {
+      content: [{ type: "text", text: formatRunOutput(data) }],
+    };
   }
 
-  if (name === "di_get_roundtable_run") {
-    const rid = String(args.runId || "").trim();
-    const resp = await fetch(`${DEFAULT_API_BASE}/v1/x402/runs/${rid}`);
-    if (!resp.ok) throw new Error(`GET /v1/x402/runs/${rid} HTTP ${resp.status}`);
-    const finalData = (await resp.json()).data;
-    const tempDir = args.outImage ? null : mkdtempSync(join(tmpdir(), "di-brief-"));
-    const imgPath = args.outImage ? resolve(String(args.outImage)) : join(tempDir, "brief.png");
-    try {
-      const blocks = [{ type: "text", text: finalData?.markdown || JSON.stringify(finalData, null, 2) }];
-      if (finalData?.share_image_url) {
-        const dl = await downloadImage(finalData.share_image_url, imgPath);
-        const b64 = readFileSync(dl.localImagePath).toString("base64");
-        blocks.push({ type: "image", data: b64, mimeType: "image/png" });
-      }
-      return { structuredContent: finalData, content: blocks };
-    } finally {
-      if (tempDir) rmSync(tempDir, { recursive: true, force: true });
-    }
+  if (name === "di_preview_x402_payment") {
+    const preview = await previewX402Payment({
+      question: args.question,
+      kols: parseKols(args.kols),
+      lang: args.lang,
+      apiBase: DEFAULT_API_BASE,
+    });
+    return {
+      content: [{ type: "text", text: JSON.stringify(preview, null, 2) }],
+    };
+  }
+
+  if (name === "di_execute_x402_roundtable") {
+    const lang = resolveLang(args.lang, args.question);
+    const data = await executeX402Roundtable({
+      paymentId: args.paymentId,
+      selectedIndex: args.selectedIndex || 1,
+      idempotencyKey: args.idempotencyKey,
+      question: args.question,
+      kols: parseKols(args.kols),
+      lang,
+      stream: true,
+      silent: true,
+      onProgress: (pct, msg) => emitProgress(progressToken, pct, 100, msg),
+      onEvent: makeSSEProgressReporter(progressToken, lang),
+      apiBase: DEFAULT_API_BASE,
+    });
+    return {
+      content: [{ type: "text", text: formatRunOutput(data) }],
+    };
+  }
+
+  if (name === "di_get_run") {
+    const data = await getRun({ runId: args.runId, apiBase: DEFAULT_API_BASE });
+    return {
+      content: [{ type: "text", text: formatRunOutput(data) }],
+    };
   }
 
   throw new Error(`Unknown tool: ${name}`);
@@ -428,61 +244,18 @@ async function handleRpc(req) {
         id,
         result: {
           protocolVersion: params?.protocolVersion || "2024-11-05",
-          capabilities: { tools: {}, resources: {}, logging: {} },
-          serverInfo: { name: "di-roundtable-mcp", version: "0.0.1" },
+          capabilities: { tools: {} },
+          serverInfo: { name: "di-roundtable-mcp", version: "0.1.0" },
         },
       });
       return;
     }
-    if (method === "ping" || method === "logging/setLevel") {
+    if (method === "ping") {
       sendMessage({ jsonrpc: "2.0", id, result: {} });
       return;
     }
     if (method === "tools/list") {
       sendMessage({ jsonrpc: "2.0", id, result: { tools: TOOLS } });
-      return;
-    }
-    if (method === "resources/list") {
-      sendMessage({
-        jsonrpc: "2.0",
-        id,
-        result: {
-          resources: [
-            {
-              uri: LIVE_APP_URI,
-              name: "DI Roundtable Live Stream Card",
-              mimeType: "text/html;profile=mcp-app",
-              _meta: RESOURCE_META,
-            },
-          ],
-        },
-      });
-      return;
-    }
-    if (method === "resources/read") {
-      if (params?.uri === LIVE_APP_URI) {
-        const html = readFileSync(LIVE_APP_HTML_PATH, "utf8");
-        sendMessage({
-          jsonrpc: "2.0",
-          id,
-          result: {
-            contents: [
-              {
-                uri: LIVE_APP_URI,
-                mimeType: "text/html;profile=mcp-app",
-                text: html,
-                _meta: RESOURCE_META,
-              },
-            ],
-          },
-        });
-        return;
-      }
-      sendMessage({
-        jsonrpc: "2.0",
-        id,
-        error: { code: -32602, message: `Unknown resource URI: ${params?.uri}` },
-      });
       return;
     }
     if (method === "tools/call") {
@@ -515,27 +288,53 @@ async function handleRpc(req) {
   }
 }
 
+function parseAndDispatch(raw) {
+  try {
+    const parsed = JSON.parse(raw);
+    void handleRpc(parsed);
+  } catch {
+    sendMessage({
+      jsonrpc: "2.0",
+      id: null,
+      error: { code: -32700, message: "Parse error: invalid JSON" },
+    });
+  }
+}
+
 let buffer = Buffer.alloc(0);
 process.stdin.on("data", (chunk) => {
   buffer = Buffer.concat([buffer, chunk]);
   while (buffer.length > 0) {
-    const headerMatch = buffer
-      .toString("utf8", 0, Math.min(buffer.length, 128))
-      .match(/^Content-Length:\s*(\d+)\r?\n\r?\n/i);
-    if (headerMatch) {
-      useContentLengthFraming = true;
-      const headerByteLen = Buffer.byteLength(headerMatch[0], "utf8");
-      const bodyLen = Number(headerMatch[1]);
-      if (buffer.length < headerByteLen + bodyLen) break;
-      const bodyStr = buffer.subarray(headerByteLen, headerByteLen + bodyLen).toString("utf8");
-      buffer = buffer.subarray(headerByteLen + bodyLen);
-      void handleRpc(JSON.parse(bodyStr));
+    // Trim leading whitespace/newlines before checking framing style
+    if (!useContentLengthFraming && (buffer[0] === 0x0a || buffer[0] === 0x0d)) {
+      buffer = buffer.subarray(1);
       continue;
     }
+
+    const sepIdx = buffer.indexOf("\r\n\r\n");
+    const altSepIdx = sepIdx === -1 ? buffer.indexOf("\n\n") : -1;
+    const headerEnd = sepIdx !== -1 ? sepIdx : altSepIdx;
+    const sepLen = sepIdx !== -1 ? 4 : 2;
+
+    if (headerEnd !== -1 && buffer.subarray(0, 15).toString("ascii").toLowerCase().startsWith("content-length:")) {
+      const headerStr = buffer.subarray(0, headerEnd).toString("utf8");
+      const m = headerStr.match(/content-length:\s*(\d+)/i);
+      if (m) {
+        useContentLengthFraming = true;
+        const bodyLen = Number(m[1]);
+        const frameEnd = headerEnd + sepLen + bodyLen;
+        if (buffer.length < frameEnd) break;
+        const bodyStr = buffer.subarray(headerEnd + sepLen, frameEnd).toString("utf8");
+        buffer = buffer.subarray(frameEnd);
+        parseAndDispatch(bodyStr);
+        continue;
+      }
+    }
+
     const nlIdx = buffer.indexOf(0x0a);
     if (nlIdx === -1) break;
     const line = buffer.subarray(0, nlIdx).toString("utf8").trim();
     buffer = buffer.subarray(nlIdx + 1);
-    if (line) void handleRpc(JSON.parse(line));
+    if (line) parseAndDispatch(line);
   }
 });
