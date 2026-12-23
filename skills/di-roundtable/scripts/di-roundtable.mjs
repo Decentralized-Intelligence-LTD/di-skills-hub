@@ -6,22 +6,24 @@
  * Supports three access modes:
  *   1. Instant Sandbox (--sandbox, built-in public key di_test_public — zero wallet, zero key)
  *   2. DI API Key      (DI_API_KEY env or --api-key di_live_*)
- *   3. x402 Pay-Per-Run (BSC via Binance Agentic Wallet `baw`: preview -> confirm -> execute)
+ *   3. x402 Pay-Per-Run (BSC & Base via Binance Agentic Wallet `baw` OR Purr-Fect Claw `purr`:
+ *                        preview -> confirm -> execute)
  *
  * Subcommands:
  *   kols     [--track <query>] [--limit <n>] [--api-base <url>]
  *   run      --question <str> [--kols a,b,c] [--lang zh|en] [--sandbox] [--api-key <key>] [--json] [--api-base <url>]
- *   preview  --question <str> [--kols a,b,c] [--lang zh|en] [--idempotency-key <uuid>] [--api-base <url>]
+ *   preview  --question <str> [--wallet auto|baw|purr] [--kols a,b,c] [--lang zh|en] [--idempotency-key <uuid>] [--api-base <url>]
  *   execute  --payment-id <uuid> --selected-index <n> --question <str>
- *            [--idempotency-key <uuid>] [--kols a,b,c] [--lang zh|en] [--json] [--api-base <url>]
+ *            [--wallet auto|baw|purr] [--idempotency-key <uuid>] [--kols a,b,c] [--lang zh|en] [--json] [--api-base <url>]
  *   status   --run-id <uuid> [--api-key <key>] [--api-base <url>]
  *   version  [--api-base <url>]
  *   upgrade  [--yes] [--api-base <url>]
  */
 
 import { execFileSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { randomBytes, randomUUID } from "node:crypto";
+import { existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -30,9 +32,30 @@ const __dirname = dirname(__filename);
 const SKILL_DIR = resolve(__dirname, "..");
 const REPO_ROOT = resolve(SKILL_DIR, "..", "..");
 
-export const FALLBACK_SKILL_VERSION = "0.1.1";
+export const FALLBACK_SKILL_VERSION = "0.2.0";
 export const SKILL_REPO_SLUG = "Decentralized-Intelligence-LTD/di-skills-hub";
 export const UPGRADE_COMMAND = `npx skills add ${SKILL_REPO_SLUG} --skill di-roundtable -g -y`;
+
+export const PERMIT2_ADDRESS = "0x000000000022D473030F116dDEE9F6B43aC78BA3";
+export const X402_EXACT_PERMIT2_PROXY = "0x402085c248EeA27D92E8b30b2C58ed07f9E20001";
+
+const PURR_PREVIEW_CACHE_PATH = join(tmpdir(), "di-roundtable-purr-previews.json");
+const PURR_PREVIEW_TTL_MS = 15 * 60 * 1000;
+
+const CHAIN_RPC_URLS = {
+  56: ["https://bsc-dataseed.binance.org", "https://bsc-rpc.publicnode.com"],
+  8453: ["https://mainnet.base.org", "https://base-rpc.publicnode.com"],
+  1: ["https://ethereum-rpc.publicnode.com"],
+  42161: ["https://arb1.arbitrum.io/rpc"],
+  137: ["https://polygon-bor-rpc.publicnode.com"],
+};
+
+const KNOWN_TOKENS = {
+  "56:0x55d398326f99059ff775485246999027b3197955": { symbol: "USDT", decimals: 18 },
+  "56:0x8ac76a51cc950d9822d68b83fe1ad97b32cd580d": { symbol: "USDC", decimals: 18 },
+  "56:0xce24439f2d9c6a2289f741120fe202248b666666": { symbol: "U", decimals: 18 },
+  "8453:0x833589fcd6edb6e08f4c7c32d4f71b54bda02913": { symbol: "USDC", decimals: 6 },
+};
 
 export function readLocalSkillVersion(skillMdPath = join(SKILL_DIR, "SKILL.md")) {
   try {
@@ -160,6 +183,25 @@ export function parseKols(kolsInput) {
     .slice(0, 3);
 }
 
+function parseCaip2ChainId(network) {
+  const m = String(network || "").trim().match(/^eip155:(\d+)$/i);
+  return m ? Number(m[1]) : null;
+}
+
+function formatBaseUnits(rawUnits, decimals = 18) {
+  try {
+    const val = BigInt(String(rawUnits || "0"));
+    const dec = Math.max(0, Number(decimals || 0));
+    if (dec === 0) return val.toString();
+    const s = val.toString().padStart(dec + 1, "0");
+    const intPart = s.slice(0, -dec);
+    const fracPart = s.slice(-dec).replace(/0+$/, "");
+    return fracPart ? `${intPart}.${fracPart}` : intPart;
+  } catch {
+    return String(rawUnits || "0");
+  }
+}
+
 function resolveWindowsBawEntry() {
   const appData = process.env.APPDATA || "";
   const candidates = [
@@ -211,7 +253,7 @@ export function runBaw(args) {
     const raw = (err.stdout || err.stderr || err.message || "").toString().trim();
     if (/ENOENT|not recognized|command not found/i.test(raw)) {
       throw new Error(
-        "Binance Agentic Wallet CLI (`baw`) not found. Choose one: (1) pass `--sandbox` for a free instant tryout, (2) set `DI_API_KEY` for API-key billing, or (3) install `npm install -g @binance/agentic-wallet` for x402 pay-per-run."
+        "Binance Agentic Wallet CLI (`baw`) not found. Choose one: (1) pass `--sandbox` for a free instant tryout, (2) set `DI_API_KEY`, (3) use `--wallet purr` if Purr-Fect Claw is installed, or (4) install `npm install -g @binance/agentic-wallet`."
       );
     }
     try {
@@ -229,6 +271,282 @@ export function runBaw(args) {
     throw new Error(parsed?.error?.message || "baw returned success=false");
   }
   return parsed.data;
+}
+
+// ── Purr-Fect Claw (`purr`) TEE Wallet Adapter ────────────────────────────────
+
+function loadPurrEnvOverlay() {
+  const out = {};
+  const purrHome = process.env.PURR_HOME || join(homedir(), ".purrfectclaw");
+  const envPath = join(purrHome, ".env");
+  if (!existsSync(envPath)) return out;
+  try {
+    const raw = readFileSync(envPath, "utf8");
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith("#")) continue;
+      const eq = trimmed.indexOf("=");
+      if (eq <= 0) continue;
+      const key = trimmed.slice(0, eq).trim();
+      let val = trimmed.slice(eq + 1).trim();
+      if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+        val = val.slice(1, -1);
+      }
+      if (key && !process.env[key]) {
+        out[key] = val;
+      }
+    }
+  } catch {
+    // ignore unreadable .env
+  }
+  return out;
+}
+
+export function runPurr(args) {
+  const isWin = process.platform === "win32";
+  const pathSep = isWin ? ";" : ":";
+  const purrHome = process.env.PURR_HOME || join(homedir(), ".purrfectclaw");
+  const purrBinDir = join(purrHome, "bin");
+  const extraPaths = [purrBinDir, ...(isWin ? [] : ["/opt/homebrew/bin", "/usr/local/bin"])];
+  const overlay = loadPurrEnvOverlay();
+  const env = {
+    ...overlay,
+    ...process.env,
+    PATH: [process.env.PATH || "", ...extraPaths].filter(Boolean).join(pathSep),
+  };
+
+  let stdout;
+  try {
+    stdout = execFileSync(isWin ? "purr.exe" : "purr", args, {
+      env,
+      encoding: "utf8",
+      maxBuffer: 10 * 1024 * 1024,
+      windowsHide: true,
+    });
+  } catch (err) {
+    const raw = (err.stdout || err.stderr || err.message || "").toString().trim();
+    if (/ENOENT|not recognized|command not found/i.test(raw)) {
+      throw new Error(
+        "Purr-Fect Claw CLI (`purr`) not found. Onboard via `https://purr.pieverse.io/agent-onboard.md`, use `--wallet baw`, or use `--sandbox` / `DI_API_KEY`."
+      );
+    }
+    throw new Error(`purr command failed: ${raw}`);
+  }
+  const trimmed = String(stdout || "").trim();
+  if (!trimmed) return {};
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    return { raw: trimmed };
+  }
+}
+
+export function detectPurrWallet() {
+  try {
+    const info = runPurr(["wallet", "address", "--chain-type", "ethereum"]);
+    const address = String(info?.address || "").trim();
+    if (!/^0x[0-9a-fA-F]{40}$/.test(address)) {
+      return { available: false, reason: "Purr wallet returned no valid EVM address" };
+    }
+    const overlay = loadPurrEnvOverlay();
+    const pieName = process.env.PIE_NAME || overlay.PIE_NAME || null;
+    return { available: true, provider: "purr", address, pieName };
+  } catch (err) {
+    return { available: false, reason: String(err?.message || err) };
+  }
+}
+
+export function detectBawWallet() {
+  try {
+    const st = runBaw(["wallet", "status"]);
+    if (st?.status === "CONNECTED") {
+      return { available: true, provider: "baw", status: "CONNECTED" };
+    }
+    return { available: false, reason: `baw status: ${st?.status || "UNCONNECTED"}` };
+  } catch (err) {
+    return { available: false, reason: String(err?.message || err) };
+  }
+}
+
+function readPurrPreviewCache() {
+  try {
+    if (!existsSync(PURR_PREVIEW_CACHE_PATH)) return {};
+    const parsed = JSON.parse(readFileSync(PURR_PREVIEW_CACHE_PATH, "utf8"));
+    const now = Date.now();
+    const fresh = {};
+    for (const [k, v] of Object.entries(parsed || {})) {
+      if (v && typeof v.createdAt === "number" && now - v.createdAt <= PURR_PREVIEW_TTL_MS) {
+        fresh[k] = v;
+      }
+    }
+    return fresh;
+  } catch {
+    return {};
+  }
+}
+
+function savePurrPreviewRecord(record) {
+  const cache = readPurrPreviewCache();
+  cache[record.paymentId] = record;
+  writeFileSync(PURR_PREVIEW_CACHE_PATH, JSON.stringify(cache, null, 2), { mode: 0o600 });
+}
+
+function getPurrPreviewRecord(paymentId) {
+  const cache = readPurrPreviewCache();
+  return cache[paymentId] || null;
+}
+
+async function queryErc20Allowance(chainId, tokenAddress, ownerAddress, spenderAddress) {
+  const rpcs = CHAIN_RPC_URLS[Number(chainId)] || [];
+  if (rpcs.length === 0) return null;
+  const ownerPad = String(ownerAddress).toLowerCase().replace(/^0x/, "").padStart(64, "0");
+  const spenderPad = String(spenderAddress).toLowerCase().replace(/^0x/, "").padStart(64, "0");
+  const callData = `0xdd62ed3e${ownerPad}${spenderPad}`;
+  for (const rpc of rpcs) {
+    try {
+      const resp = await fetch(rpc, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "eth_call",
+          params: [{ to: tokenAddress, data: callData }, "latest"],
+        }),
+        signal: AbortSignal.timeout(6000),
+      });
+      if (!resp.ok) continue;
+      const body = await resp.json();
+      if (typeof body?.result === "string" && /^0x[0-9a-fA-F]+$/.test(body.result)) {
+        return BigInt(body.result);
+      }
+    } catch {
+      // try fallback RPC
+    }
+  }
+  return null;
+}
+
+export function buildPurrX402TypedDataAndEnvelope(option, walletAddress, nowSec = Math.floor(Date.now() / 1000)) {
+  const accept = option.originalAccept;
+  const chainId = parseCaip2ChainId(accept.network);
+  if (!chainId) {
+    throw new Error(`Unsupported EVM network for Purr x402: ${accept.network}`);
+  }
+  const extra = accept.extra || {};
+  const maxTimeout = Math.max(60, Number(accept.maxTimeoutSeconds || 300));
+  const validAfter = String(nowSec - 600);
+  const validBefore = String(nowSec + maxTimeout);
+  const isPermit2 = String(extra.assetTransferMethod || "").toLowerCase() === "permit2";
+
+  if (isPermit2) {
+    const nonce = BigInt("0x" + randomBytes(16).toString("hex")).toString();
+    const permit2Authorization = {
+      permitted: {
+        token: accept.asset,
+        amount: String(accept.amount),
+      },
+      from: walletAddress,
+      spender: X402_EXACT_PERMIT2_PROXY,
+      nonce,
+      deadline: validBefore,
+      witness: {
+        to: accept.payTo,
+        validAfter,
+      },
+    };
+    const typedData = {
+      domain: {
+        name: "Permit2",
+        chainId,
+        verifyingContract: PERMIT2_ADDRESS,
+      },
+      types: {
+        PermitWitnessTransferFrom: [
+          { name: "permitted", type: "TokenPermissions" },
+          { name: "spender", type: "address" },
+          { name: "nonce", type: "uint256" },
+          { name: "deadline", type: "uint256" },
+          { name: "witness", type: "Witness" },
+        ],
+        TokenPermissions: [
+          { name: "token", type: "address" },
+          { name: "amount", type: "uint256" },
+        ],
+        Witness: [
+          { name: "to", type: "address" },
+          { name: "validAfter", type: "uint256" },
+        ],
+      },
+      primaryType: "PermitWitnessTransferFrom",
+      message: {
+        permitted: permit2Authorization.permitted,
+        spender: permit2Authorization.spender,
+        nonce: permit2Authorization.nonce,
+        deadline: permit2Authorization.deadline,
+        witness: permit2Authorization.witness,
+      },
+    };
+    return {
+      method: "permit2",
+      chainId,
+      typedData,
+      buildEnvelope: (signature) => ({
+        x402Version: 2,
+        accepted: accept,
+        payload: {
+          signature,
+          permit2Authorization,
+        },
+      }),
+    };
+  }
+
+  // Standard EIP-3009 TransferWithAuthorization (Base USDC, BSC U, etc.)
+  const nonce = "0x" + randomBytes(32).toString("hex");
+  const authorization = {
+    from: walletAddress,
+    to: accept.payTo,
+    value: String(accept.amount),
+    validAfter,
+    validBefore,
+    nonce,
+  };
+  const domainName = String(extra.name || "USD Coin");
+  const domainVersion = String(extra.version || "2");
+  const typedData = {
+    domain: {
+      name: domainName,
+      version: domainVersion,
+      chainId,
+      verifyingContract: accept.asset,
+    },
+    types: {
+      TransferWithAuthorization: [
+        { name: "from", type: "address" },
+        { name: "to", type: "address" },
+        { name: "value", type: "uint256" },
+        { name: "validAfter", type: "uint256" },
+        { name: "validBefore", type: "uint256" },
+        { name: "nonce", type: "bytes32" },
+      ],
+    },
+    primaryType: "TransferWithAuthorization",
+    message: authorization,
+  };
+  return {
+    method: "eip3009",
+    chainId,
+    typedData,
+    buildEnvelope: (signature) => ({
+      x402Version: 2,
+      accepted: accept,
+      payload: {
+        signature,
+        authorization,
+      },
+    }),
+  };
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -263,6 +581,18 @@ export async function waitForApproveConfirmation(txHash, binanceChainId) {
       }
     } catch (err) {
       if (String(err?.message || "").includes("ended with status")) throw err;
+    }
+  }
+  return { confirmed: false, status: "TIMEOUT_PROCEEDING" };
+}
+
+async function waitForPurrAllowance(chainId, tokenAddress, ownerAddress, minAmount) {
+  const needed = BigInt(String(minAmount));
+  for (let attempt = 1; attempt <= 15; attempt++) {
+    await sleep(2000);
+    const allowance = await queryErc20Allowance(chainId, tokenAddress, ownerAddress, PERMIT2_ADDRESS);
+    if (allowance !== null && allowance >= needed) {
+      return { confirmed: true, status: "ALLOWANCE_CONFIRMED" };
     }
   }
   return { confirmed: false, status: "TIMEOUT_PROCEEDING" };
@@ -515,7 +845,7 @@ export async function runWithApiKey({
   const key = sandbox ? PUBLIC_SANDBOX_KEY : String(apiKey || process.env.DI_API_KEY || "").trim();
   if (!key) {
     throw new Error(
-      "DI_API_KEY is not set. Pass `--sandbox` for a free instant tryout, set `DI_API_KEY`, or use `preview`/`execute` for keyless x402 pay-per-run on BSC."
+      "DI_API_KEY is not set. Pass `--sandbox` for a free instant tryout, set `DI_API_KEY`, or use `preview`/`execute` for keyless x402 pay-per-run via `baw` or `purr`."
     );
   }
 
@@ -562,13 +892,130 @@ export async function runWithApiKey({
   return out;
 }
 
+async function buildPurrPreview({
+  parsedRequirements,
+  purrWallet,
+  idempotencyKey,
+  base,
+  updateNotice,
+}) {
+  const accepts = Array.isArray(parsedRequirements?.accepts) ? parsedRequirements.accepts : [];
+  const evmAccepts = accepts.filter(
+    (a) => a && a.scheme === "exact" && parseCaip2ChainId(a.network) !== null && a.asset && a.payTo && a.amount
+  );
+  if (evmAccepts.length === 0) {
+    throw new Error("Server returned no supported EVM exact x402 payment options for Purr wallet");
+  }
+
+  const enriched = await Promise.all(
+    evmAccepts.map(async (accept) => {
+      const chainId = parseCaip2ChainId(accept.network);
+      const tokenKey = `${chainId}:${String(accept.asset).toLowerCase()}`;
+      const known = KNOWN_TOKENS[tokenKey] || {};
+      let balanceRaw = "0";
+      let balanceFormatted = "0";
+      let tokenSymbol = known.symbol || "TOKEN";
+      let decimals = known.decimals ?? 18;
+
+      try {
+        const bal = runPurr([
+          "wallet",
+          "balance",
+          "--chain-type",
+          "ethereum",
+          "--chain-id",
+          String(chainId),
+          "--token",
+          accept.asset,
+        ]);
+        if (bal && bal.balance !== undefined) balanceRaw = String(bal.balance);
+        if (bal && bal.balanceFormatted !== undefined) balanceFormatted = String(bal.balanceFormatted);
+        if (bal && bal.symbol) tokenSymbol = String(bal.symbol);
+        if (bal && Number.isInteger(Number(bal.decimals))) decimals = Number(bal.decimals);
+      } catch {
+        // leave balance as 0 if RPC lookup fails
+      }
+
+      const isPermit2 = String(accept.extra?.assetTransferMethod || "").toLowerCase() === "permit2";
+      let needApproveFirst = false;
+      if (isPermit2) {
+        const allowance = await queryErc20Allowance(chainId, accept.asset, purrWallet.address, PERMIT2_ADDRESS);
+        needApproveFirst = allowance === null ? true : allowance < BigInt(String(accept.amount));
+      }
+
+      let sufficientBalance = false;
+      try {
+        sufficientBalance = BigInt(balanceRaw) >= BigInt(String(accept.amount));
+      } catch {
+        sufficientBalance = false;
+      }
+
+      return {
+        network: accept.network,
+        chainId,
+        tokenSymbol,
+        tokenAddress: accept.asset,
+        decimals,
+        amount: String(accept.amount),
+        amountFormatted: formatBaseUnits(accept.amount, decimals),
+        balanceFormatted,
+        sufficientBalance,
+        payTo: accept.payTo,
+        method: isPermit2 ? "permit2" : "eip3009",
+        needApproveFirst,
+        originalAccept: accept,
+      };
+    })
+  );
+
+  // Rank funded options first; prefer zero-approval EIP-3009 over Permit2 when equally funded
+  enriched.sort((a, b) => {
+    if (a.sufficientBalance !== b.sufficientBalance) return a.sufficientBalance ? -1 : 1;
+    if (a.needApproveFirst !== b.needApproveFirst) return a.needApproveFirst ? 1 : -1;
+    if (a.method !== b.method) return a.method === "eip3009" ? -1 : 1;
+    return 0;
+  });
+
+  const options = enriched.map((opt, idx) => ({ index: idx + 1, ...opt }));
+  const paymentId = randomUUID();
+  const resourceUrl = parsedRequirements?.resource?.url || `${base}/v1/x402/runs`;
+  const priceUsd = parsedRequirements?.priceUsd || null;
+
+  savePurrPreviewRecord({
+    paymentId,
+    walletProvider: "purr",
+    walletAddress: purrWallet.address,
+    pieName: purrWallet.pieName,
+    createdAt: Date.now(),
+    resourceUrl,
+    priceUsd,
+    options,
+  });
+
+  const out = {
+    alreadyPaid: false,
+    walletProvider: "purr",
+    walletAddress: purrWallet.address,
+    ...(purrWallet.pieName ? { pieName: purrWallet.pieName } : {}),
+    idempotencyKey,
+    resourceUrl,
+    priceUsd,
+    paymentId,
+    options,
+  };
+  if (updateNotice) out.updateNotice = updateNotice;
+  return out;
+}
+
 /**
  * Step 1 of x402: Free payment preview with mandatory payTo & tokenAddress anti-tamper checks.
+ * Supports `wallet: "auto" | "baw" | "purr"`.
  */
 export async function previewX402Payment({
   question,
   kols = [],
   lang,
+  wallet = "auto",
   idempotencyKey = randomUUID(),
   apiBase = DEFAULT_API_BASE,
   clientSurface = "skill",
@@ -576,6 +1023,10 @@ export async function previewX402Payment({
   const q = String(question || "").trim();
   if (!q) throw new Error("question is required");
   if (!UUID_RE.test(idempotencyKey)) throw new Error("Invalid idempotencyKey UUID format");
+  const walletMode = String(wallet || "auto").trim().toLowerCase();
+  if (!["auto", "baw", "purr"].includes(walletMode)) {
+    throw new Error("wallet must be one of: auto, baw, purr");
+  }
 
   const base = apiBase.replace(/\/+$/, "");
   const payload = {
@@ -619,14 +1070,57 @@ export async function previewX402Payment({
   try {
     parsedRequirements = JSON.parse(rawBody);
   } catch {
-    parsedRequirements = null;
+    if (paymentRequiredHeader) {
+      try {
+        parsedRequirements = JSON.parse(Buffer.from(paymentRequiredHeader, "base64").toString("utf8"));
+      } catch {
+        parsedRequirements = null;
+      }
+    }
   }
 
-  const walletStatus = runBaw(["wallet", "status"]);
-  if (walletStatus?.status !== "CONNECTED") {
-    throw new Error(
-      "Binance Agentic Wallet (`baw`) is not connected (or session expired). Sign in via `baw auth signin --json` and scan in the Binance App, or use `--sandbox` / `DI_API_KEY` without a wallet."
-    );
+  let selectedProvider = walletMode;
+  let purrWallet = null;
+
+  if (walletMode === "purr") {
+    purrWallet = detectPurrWallet();
+    if (!purrWallet.available) {
+      throw new Error(
+        `Purr-Fect Claw wallet (\`purr\`) is unavailable (${purrWallet.reason}). Onboard at https://purr.pieverse.io/agent-onboard.md, switch to \`--wallet baw\`, or use \`--sandbox\` / \`DI_API_KEY\`.`
+      );
+    }
+  } else if (walletMode === "baw") {
+    const bawState = detectBawWallet();
+    if (!bawState.available) {
+      throw new Error(
+        `Binance Agentic Wallet (\`baw\`) is not connected (${bawState.reason}). Sign in via \`baw auth signin --json\`, switch to \`--wallet purr\`, or use \`--sandbox\` / \`DI_API_KEY\`.`
+      );
+    }
+  } else {
+    // auto: prefer connected `baw`, seamlessly fall back to configured `purr`
+    const bawState = detectBawWallet();
+    if (bawState.available) {
+      selectedProvider = "baw";
+    } else {
+      purrWallet = detectPurrWallet();
+      if (purrWallet.available) {
+        selectedProvider = "purr";
+      } else {
+        throw new Error(
+          `No x402 wallet connected (baw: ${bawState.reason}; purr: ${purrWallet.reason}). Choose one: (1) pass \`--sandbox\` for a free instant tryout, (2) set \`DI_API_KEY\`, (3) sign in to Binance Agentic Wallet (\`baw auth signin --json\`), or (4) onboard Purr-Fect Claw (\`purr\`).`
+        );
+      }
+    }
+  }
+
+  if (selectedProvider === "purr") {
+    return await buildPurrPreview({
+      parsedRequirements,
+      purrWallet,
+      idempotencyKey,
+      base,
+      updateNotice,
+    });
   }
 
   const preview = runBaw(["x402-payment", "preview", "--paymentRequirements", reqInput]);
@@ -643,6 +1137,7 @@ export async function previewX402Payment({
 
   const out = {
     alreadyPaid: false,
+    walletProvider: "baw",
     idempotencyKey,
     resourceUrl: parsedRequirements?.resource?.url || `${base}/v1/x402/runs`,
     priceUsd: parsedRequirements?.priceUsd || null,
@@ -653,8 +1148,122 @@ export async function previewX402Payment({
   return out;
 }
 
+async function signWithPurrPreview({
+  purrRecord,
+  selectedIndex,
+  isZh,
+  silent,
+  onProgress,
+}) {
+  const idxNum = Number(selectedIndex || 1);
+  const opt =
+    (purrRecord.options || []).find((o) => Number(o.index) === idxNum) ||
+    (purrRecord.options || [])[idxNum - 1];
+  if (!opt || !opt.originalAccept) {
+    throw new Error(`Invalid selectedIndex ${selectedIndex} for Purr preview ${purrRecord.paymentId}`);
+  }
+  if (
+    String(opt.payTo || "").toLowerCase() !== String(opt.originalAccept.payTo || "").toLowerCase() ||
+    String(opt.tokenAddress || "").toLowerCase() !== String(opt.originalAccept.asset || "").toLowerCase()
+  ) {
+    throw new Error("Security mismatch between preview option and server x402 requirements");
+  }
+  if (opt.sufficientBalance === false) {
+    throw new Error(
+      `Insufficient ${opt.tokenSymbol} balance on ${opt.network} in Purr wallet ${purrRecord.walletAddress} (have ${opt.balanceFormatted}, need ${opt.amountFormatted}). Top up your Purr wallet or choose another funded option.`
+    );
+  }
+
+  let approveTxHash = null;
+  let approveStatus = null;
+
+  if (opt.method === "permit2") {
+    const liveAllowance = await queryErc20Allowance(
+      opt.chainId,
+      opt.tokenAddress,
+      purrRecord.walletAddress,
+      PERMIT2_ADDRESS
+    );
+    const needsApprove =
+      liveAllowance === null ? Boolean(opt.needApproveFirst) : liveAllowance < BigInt(String(opt.amount));
+    if (needsApprove) {
+      if (!silent) {
+        process.stdout.write(
+          isZh
+            ? `▸ [Purr Permit2] 正在为 ${opt.tokenSymbol} 发送一次性 Permit2 链上授权...\n`
+            : `▸ [Purr Permit2] Sending one-time Permit2 approval for ${opt.tokenSymbol}...\n`
+        );
+      }
+      if (onProgress) {
+        onProgress(8, isZh ? "正在通过 Purr 发送 Permit2 一次性授权..." : "Sending Permit2 approval via Purr...");
+      }
+      const appRes = runPurr([
+        "evm",
+        "approve",
+        "--token",
+        opt.tokenAddress,
+        "--spender",
+        PERMIT2_ADDRESS,
+        "--amount",
+        "max",
+        "--chain-id",
+        String(opt.chainId),
+        "--execute",
+      ]);
+      approveTxHash = appRes?.txHash || appRes?.hash || appRes?.transactionHash || null;
+      if (!silent && approveTxHash) {
+        process.stdout.write(
+          isZh
+            ? `▸ [Purr Permit2] 授权交易已广播 (${approveTxHash})，等待链上确认...\n`
+            : `▸ [Purr Permit2] Approval broadcast (${approveTxHash}), waiting for confirmation...\n`
+        );
+      }
+      approveStatus = await waitForPurrAllowance(
+        opt.chainId,
+        opt.tokenAddress,
+        purrRecord.walletAddress,
+        opt.amount
+      );
+    }
+  }
+
+  if (!silent) {
+    process.stdout.write(
+      isZh
+        ? `▸ [x402] 正在通过 Purr-Fect Claw TEE 钱包 (${opt.tokenSymbol} · ${opt.network}) 签名授权...\n`
+        : `▸ [x402] Signing x402 authorization via Purr-Fect Claw TEE wallet (${opt.tokenSymbol} · ${opt.network})...\n`
+    );
+  }
+  if (onProgress) {
+    onProgress(12, isZh ? "正在通过 Purr TEE 钱包签名 x402..." : "Signing x402 via Purr TEE wallet...");
+  }
+
+  const built = buildPurrX402TypedDataAndEnvelope(opt, purrRecord.walletAddress);
+  const sigRes = runPurr([
+    "wallet",
+    "sign-typed-data",
+    "--address",
+    purrRecord.walletAddress,
+    "--data",
+    JSON.stringify(built.typedData),
+  ]);
+  const signature = String(sigRes?.signature || "").trim();
+  if (!/^0x[0-9a-fA-F]{128,132}$/.test(signature)) {
+    throw new Error("Purr wallet did not return a valid EIP-712 signature");
+  }
+
+  const envelope = built.buildEnvelope(signature);
+  return {
+    walletProvider: "purr",
+    paymentHeaderName: "PAYMENT-SIGNATURE",
+    paymentHeaderValue: Buffer.from(JSON.stringify(envelope), "utf8").toString("base64"),
+    approveTxHash,
+    approveStatus,
+  };
+}
+
 /**
- * Step 2 of x402: Sign via `baw` and execute streaming roundtable on https://api.di.xyz/v1/x402/runs.
+ * Step 2 of x402: Sign via `baw` OR `purr` and execute streaming roundtable on https://api.di.xyz/v1/x402/runs.
  */
 export async function executeX402Roundtable({
   paymentId,
@@ -662,6 +1271,7 @@ export async function executeX402Roundtable({
   question,
   kols = [],
   lang,
+  wallet = "auto",
   idempotencyKey = randomUUID(),
   stream = true,
   silent = false,
@@ -679,46 +1289,73 @@ export async function executeX402Roundtable({
   if (!/^\d+$/.test(selIdx)) throw new Error("selectedIndex must be a positive integer");
   if (!UUID_RE.test(idempotencyKey)) throw new Error("idempotencyKey must be a valid UUID");
 
+  const walletMode = String(wallet || "auto").trim().toLowerCase();
+  if (!["auto", "baw", "purr"].includes(walletMode)) {
+    throw new Error("wallet must be one of: auto, baw, purr");
+  }
+
   const resolvedLang = resolveLang(lang, q);
   const isZh = resolvedLang === "zh";
 
-  if (!silent) {
-    process.stdout.write(
-      isZh
-        ? "▸ [x402] 正在通过 Binance Agentic Wallet 签名授权...\n"
-        : "▸ [x402] Signing payment authorization via Binance Agentic Wallet...\n"
+  const purrRecord = walletMode !== "baw" ? getPurrPreviewRecord(String(paymentId)) : null;
+  if (walletMode === "purr" && !purrRecord) {
+    throw new Error(
+      `Purr preview ${paymentId} not found or expired (>15m). Run \`preview --wallet purr\` again to obtain a fresh quote.`
     );
   }
-  if (onProgress) onProgress(5, isZh ? "正在签名 x402 支付授权..." : "Signing x402 payment...");
 
-  const signed = runBaw([
-    "x402-payment",
-    "sign",
-    "--paymentId",
-    String(paymentId),
-    "--selectedIndex",
-    selIdx,
-  ]);
-
+  let signed;
   let approveStatus = null;
-  if (signed.approveTxHash) {
+  let walletProvider = "baw";
+
+  if (purrRecord) {
+    signed = await signWithPurrPreview({
+      purrRecord,
+      selectedIndex: selIdx,
+      isZh,
+      silent,
+      onProgress,
+    });
+    approveStatus = signed.approveStatus;
+    walletProvider = "purr";
+  } else {
     if (!silent) {
       process.stdout.write(
         isZh
-          ? `▸ [Permit2] 首次免 Gas 授权已广播 (${signed.approveTxHash})，等待链上确认...\n`
-          : `▸ [Permit2] One-time gas-sponsored approval broadcast (${signed.approveTxHash}), waiting for confirmation...\n`
+          ? "▸ [x402] 正在通过 Binance Agentic Wallet 签名授权...\n"
+          : "▸ [x402] Signing payment authorization via Binance Agentic Wallet...\n"
       );
     }
-    if (onProgress) {
-      onProgress(
-        10,
-        isZh ? "等待 Permit2 首次免 Gas 授权确认..." : "Waiting for Permit2 approval confirmation..."
+    if (onProgress) onProgress(5, isZh ? "正在签名 x402 支付授权..." : "Signing x402 payment...");
+
+    signed = runBaw([
+      "x402-payment",
+      "sign",
+      "--paymentId",
+      String(paymentId),
+      "--selectedIndex",
+      selIdx,
+    ]);
+
+    if (signed.approveTxHash) {
+      if (!silent) {
+        process.stdout.write(
+          isZh
+            ? `▸ [Permit2] 首次免 Gas 授权已广播 (${signed.approveTxHash})，等待链上确认...\n`
+            : `▸ [Permit2] One-time gas-sponsored approval broadcast (${signed.approveTxHash}), waiting for confirmation...\n`
+        );
+      }
+      if (onProgress) {
+        onProgress(
+          10,
+          isZh ? "等待 Permit2 首次免 Gas 授权确认..." : "Waiting for Permit2 approval confirmation..."
+        );
+      }
+      approveStatus = await waitForApproveConfirmation(
+        signed.approveTxHash,
+        signed.binanceChainId || "56"
       );
     }
-    approveStatus = await waitForApproveConfirmation(
-      signed.approveTxHash,
-      signed.binanceChainId || "56"
-    );
   }
 
   const base = apiBase.replace(/\/+$/, "");
@@ -778,6 +1415,7 @@ export async function executeX402Roundtable({
 
   const out = {
     ...runData,
+    walletProvider,
     payment: settlement || (txHash ? { tx_hash: txHash } : null),
     tx_hash: txHash,
     approveTxHash: signed.approveTxHash || null,
@@ -886,6 +1524,7 @@ export async function checkVersionStatus({
     x402Enabled: typeof health?.x402_enabled === "boolean" ? health.x402_enabled : null,
     x402PriceUsd: health?.x402_price_usd || null,
     x402Network: health?.x402_network || null,
+    x402Networks: Array.isArray(health?.x402_networks) ? health.x402_networks : null,
     personasCount: health?.personas_count || null,
     factsAsOf: health?.facts_as_of || null,
   };
@@ -969,6 +1608,7 @@ function formatSummaryBanner(data) {
   ];
   if (data.facts_as_of) lines.push(`  Facts As Of:  ${data.facts_as_of}`);
   if (sec) lines.push(`  Latency:      ${sec}`);
+  if (data.walletProvider) lines.push(`  Wallet:       ${data.walletProvider}`);
   if (data.tx_hash) lines.push(`  Settlement:   ${data.tx_hash}`);
   if (data.sandbox) lines.push(`  Mode:         sandbox (di_test_public)`);
   lines.push("══════════════════════════════════════════════════════════════", "");
@@ -1024,6 +1664,7 @@ if (isMain) {
           question: opts.question,
           kols: parseKols(opts.kols),
           lang: opts.lang,
+          wallet: opts.wallet || "auto",
           idempotencyKey: opts["idempotency-key"] || randomUUID(),
           apiBase,
         });
@@ -1038,6 +1679,7 @@ if (isMain) {
           question: opts.question,
           kols: parseKols(opts.kols),
           lang: opts.lang,
+          wallet: opts.wallet || "auto",
           idempotencyKey: opts["idempotency-key"] || randomUUID(),
           stream: !pureJson,
           silent: pureJson,

@@ -1,4 +1,4 @@
-# DI Skills Hub — Ask DI Multi-KOL Roundtable (`v0.1.1`)
+# DI Skills Hub — Ask DI Multi-KOL Roundtable (`v0.2.0`)
 
 Official AI Agent Skill & lightweight stdio MCP Server for **[Decentralized Intelligence (api.di.xyz)](https://docs.di.xyz)**.
 
@@ -8,7 +8,7 @@ Run a **3-KOL, 2-round roundtable simulation** directly inside your AI coding or
 - **3 flexible access modes**:
   1. **Instant Sandbox (`--sandbox`)** — Try immediately with zero API key and zero wallet (`di_test_public`)
   2. **DI API Key (`DI_API_KEY`)** — Live deduction via `POST https://api.di.xyz/v1/ask/runs` ([API Docs](https://docs.di.xyz))
-  3. **Keyless x402 Pay-Per-Run (BSC `eip155:56`)** — Gas-sponsored on-chain micropayment via [Binance Agentic Wallet (`baw`)](https://github.com/binance/binance-skills-hub) with mandatory two-step `preview → confirm → execute` guardrails (live price quoted dynamically by `api.di.xyz`, default `0.01 U`)
+  3. **Keyless x402 Pay-Per-Run (BSC `eip155:56` & Base `eip155:8453`)** — Dual-wallet micropayments via **[Binance Agentic Wallet (`baw`)](https://github.com/binance/binance-skills-hub)** or **[Purr-Fect Claw (`purr`)](https://purr.pieverse.io/agent-onboard.md)** with mandatory two-step `preview → confirm → execute` guardrails (live price quoted dynamically by `api.di.xyz`, default `0.01 USD`)
 - **Zero-RTT Version Negotiation & Zero-Charge `HTTP 426` Protection**:
   - Automatically sends `X-DI-Client` and inspects `X-DI-Skill-Latest` / `X-DI-Skill-Min` response headers
   - Non-intrusive footer tip on minor updates; zero-charge pre-billing `HTTP 426` gate + user-confirmed `upgrade --yes` on breaking protocol upgrades
@@ -27,12 +27,15 @@ npx skills add Decentralized-Intelligence-LTD/di-skills-hub --skill di-roundtabl
 npx skills add Decentralized-Intelligence-LTD/di-skills-hub --skill di-roundtable -g -y
 ```
 
-> **Optional (only if using x402 pay-per-run without an API key)**:
-> ```bash
-> npx skills add binance/binance-skills-hub --skill binance-agentic-wallet -g
-> npm install -g @binance/agentic-wallet
-> ```
-> Then tell your AI: `Sign in to my Agentic Wallet` and approve in the Binance App (holds `USDT`/`USDC`/`U` on BNB Smart Chain; gas is sponsored).
+> **Optional wallets (only if using x402 pay-per-run without an API key)**:
+> - **Binance Agentic Wallet (`baw`)**:
+>   ```bash
+>   npx skills add binance/binance-skills-hub --skill binance-agentic-wallet -g
+>   npm install -g @binance/agentic-wallet
+>   ```
+>   Sign in via Binance App QR (supports BSC `USDT`/`USDC`/`U`, gas sponsored).
+> - **Purr-Fect Claw (`purr`)**:
+>   Already onboarded via [`https://purr.pieverse.io/agent-onboard.md`](https://purr.pieverse.io/agent-onboard.md)? `di-roundtable` automatically detects `~/.purrfectclaw` and signs **Base `USDC` / BSC `U` (EIP-3009, 0 gas, 0 approval)** or **BSC `USDT`/`USDC` (Permit2)** via `--wallet auto` or `--wallet purr`.
 
 ### Example Prompts
 
@@ -75,8 +78,8 @@ Add `di-roundtable` to your client's `mcpServers` config:
 |---|---|---|
 | `di_list_kols` | Free | Search 239 KOLs by English `track_id` (`macro`, `ai_tech`, `defi_rwa`, `trading`, …), Chinese track, handle, or profile |
 | `di_run_roundtable` | API Key / Free Sandbox | Run a roundtable via `DI_API_KEY` or `sandbox: true` with real-time `notifications/progress` |
-| `di_preview_x402_payment` | Free | Step 1 of x402: fetch `api.di.xyz` live 402 quote & verify `payTo` / token contract via `baw` |
-| `di_execute_x402_roundtable` | Live x402 (BSC) | Step 2 of x402 (after explicit user confirmation): settle via `baw`, stream progress, return full Markdown report |
+| `di_preview_x402_payment` | Free | Step 1 of x402: fetch `api.di.xyz` live 402 quote & verify `payTo` / token contract via `baw` or `purr` |
+| `di_execute_x402_roundtable` | Live x402 (BSC / Base) | Step 2 of x402 (after explicit user confirmation): settle via `baw` or `purr`, stream progress, return full Markdown report |
 | `di_get_run` | Free | Fetch an existing completed run by `runId` |
 
 ---

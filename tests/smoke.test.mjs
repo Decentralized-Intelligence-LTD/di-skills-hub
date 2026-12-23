@@ -12,8 +12,11 @@ const execFileAsync = promisify(execFile);
 
 import {
   FALLBACK_SKILL_VERSION,
+  PERMIT2_ADDRESS,
   SKILL_VERSION,
   UPGRADE_COMMAND,
+  X402_EXACT_PERMIT2_PROXY,
+  buildPurrX402TypedDataAndEnvelope,
   checkVersionStatus,
   compareSemver,
   listKols,
@@ -371,5 +374,181 @@ test("6. Stdio MCP Server survives malformed input, supports Content-Length fram
   } finally {
     child.kill();
     await gw.close();
+  }
+});
+
+test("7. Purr dual-wallet auto-fallback, EIP-3009 & Permit2 typed-data signing, and E2E preview -> execute", async () => {
+  // 7a. Cross-platform pure unit verification of Permit2 & EIP-3009 typed-data structure
+  const payTo = "0x8806D49348cBF2a901a16D9c3698BbFEb18FF433";
+  const payer = "0xe6d7e0982211F55C86c9eC92A878FF68361CADa4";
+  const permit2Built = buildPurrX402TypedDataAndEnvelope(
+    {
+      originalAccept: {
+        scheme: "exact",
+        network: "eip155:56",
+        asset: "0x55d398326f99059fF775485246999027B3197955",
+        amount: "10000000000000000",
+        payTo,
+        maxTimeoutSeconds: 300,
+        extra: { assetTransferMethod: "permit2", name: "Permit2", version: "1" },
+      },
+    },
+    payer,
+    1800000000
+  );
+  assert.equal(permit2Built.method, "permit2");
+  assert.equal(permit2Built.typedData.domain.verifyingContract, PERMIT2_ADDRESS);
+  assert.equal(permit2Built.typedData.message.spender, X402_EXACT_PERMIT2_PROXY);
+  assert.deepEqual(
+    permit2Built.typedData.types.Witness.map((f) => f.name),
+    ["to", "validAfter"]
+  );
+  const p2Env = permit2Built.buildEnvelope("0x" + "ab".repeat(65));
+  assert.equal(p2Env.x402Version, 2);
+  assert.equal(p2Env.payload.permit2Authorization.from, payer);
+  assert.equal(p2Env.payload.permit2Authorization.witness.to, payTo);
+
+  if (process.platform === "win32") return; // POSIX fake CLI shim E2E below
+
+  // 7b. Full CLI E2E: disconnected `baw` + funded Base USDC in `purr` -> auto-fallback to `purr` -> settle & stream
+  const tmpBin = mkdtempSync(join(tmpdir(), "di-purr-shim-"));
+  const fakeBaw = join(tmpBin, "baw");
+  const fakePurr = join(tmpBin, "purr");
+  writeFileSync(
+    fakeBaw,
+    `#!/usr/bin/env node
+console.log(JSON.stringify({ success: true, data: { status: "UNCONNECTED" } }));
+`,
+    "utf8"
+  );
+  writeFileSync(
+    fakePurr,
+    `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args[0] === "wallet" && args[1] === "address") {
+  console.log(JSON.stringify({ address: "${payer}", chainId: 56, chainType: "ethereum" }));
+} else if (args[0] === "wallet" && args[1] === "balance") {
+  const tokenIdx = args.indexOf("--token");
+  const chainIdx = args.indexOf("--chain-id");
+  const token = tokenIdx >= 0 ? args[tokenIdx + 1].toLowerCase() : "";
+  const cid = chainIdx >= 0 ? Number(args[chainIdx + 1]) : 56;
+  if (cid === 8453 && token === "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913") {
+    console.log(JSON.stringify({ balance: "50000", balanceFormatted: "0.05", symbol: "USDC", decimals: 6 }));
+  } else {
+    console.log(JSON.stringify({ balance: "0", balanceFormatted: "0", symbol: "USDT", decimals: 18 }));
+  }
+} else if (args[0] === "wallet" && args[1] === "sign-typed-data") {
+  console.log(JSON.stringify({ address: "${payer}", signature: "0x" + "cd".repeat(65) }));
+}
+`,
+    "utf8"
+  );
+  chmodSync(fakeBaw, 0o755);
+  chmodSync(fakePurr, 0o755);
+
+  let receivedPaymentSig = null;
+  const gw = await startMockGateway((req, res) => {
+    const sigHdr = req.headers["payment-signature"];
+    if (!sigHdr) {
+      const ch = {
+        x402Version: 2,
+        priceUsd: "0.01",
+        resource: { url: "https://api.di.xyz/v1/x402/runs" },
+        accepts: [
+          {
+            scheme: "exact",
+            network: "eip155:56",
+            asset: "0x55d398326f99059fF775485246999027B3197955",
+            amount: "10000000000000000",
+            payTo,
+            maxTimeoutSeconds: 300,
+            extra: { assetTransferMethod: "permit2", name: "Permit2", version: "1" },
+          },
+          {
+            scheme: "exact",
+            network: "eip155:8453",
+            asset: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+            amount: "10000",
+            payTo,
+            maxTimeoutSeconds: 300,
+            extra: { name: "USD Coin", version: "2" },
+          },
+        ],
+      };
+      const raw = JSON.stringify(ch);
+      res.writeHead(402, {
+        "Content-Type": "application/json",
+        "PAYMENT-REQUIRED": Buffer.from(raw, "utf8").toString("base64"),
+      });
+      res.end(raw);
+      return;
+    }
+
+    receivedPaymentSig = JSON.parse(Buffer.from(String(sigHdr), "base64").toString("utf8"));
+    const settle = {
+      success: true,
+      network: "eip155:8453",
+      payer,
+      transaction: "0x" + "99".repeat(32),
+    };
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream; charset=utf-8",
+      "PAYMENT-RESPONSE": Buffer.from(JSON.stringify(settle), "utf8").toString("base64"),
+    });
+    res.write('id: 1\nevent: run.started\ndata: {"run_id":"33333333-4444-4555-8666-777777777777","lang":"en"}\n\n');
+    res.write('id: 2\nevent: report.ready\ndata: {"markdown":"## Purr x402 Verdict"}\n\n');
+    res.end('id: 3\nevent: run.completed\ndata: {"status":"completed","latency_ms":310}\n\n');
+  });
+
+  try {
+    const childEnv = { ...process.env, PATH: `${tmpBin}:${process.env.PATH || ""}`, PIE_NAME: "liaofan2.pie" };
+    const { stdout: prevRaw } = await execFileAsync(
+      process.execPath,
+      [CLI_PATH, "preview", "--question", "ETH outlook?", "--api-base", gw.baseUrl],
+      { encoding: "utf8", env: childEnv }
+    );
+    const preview = JSON.parse(prevRaw);
+    assert.equal(preview.success, true);
+    assert.equal(preview.walletProvider, "purr");
+    assert.equal(preview.walletAddress, payer);
+    assert.equal(preview.pieName, "liaofan2.pie");
+    // Funded Base USDC EIP-3009 must be sorted first!
+    assert.equal(preview.options[0].index, 1);
+    assert.equal(preview.options[0].network, "eip155:8453");
+    assert.equal(preview.options[0].tokenSymbol, "USDC");
+    assert.equal(preview.options[0].sufficientBalance, true);
+    assert.equal(preview.options[0].needApproveFirst, false);
+
+    const { stdout: execRaw } = await execFileAsync(
+      process.execPath,
+      [
+        CLI_PATH,
+        "execute",
+        "--payment-id",
+        preview.paymentId,
+        "--selected-index",
+        "1",
+        "--idempotency-key",
+        preview.idempotencyKey,
+        "--question",
+        "ETH outlook?",
+        "--json",
+        "--api-base",
+        gw.baseUrl,
+      ],
+      { encoding: "utf8", env: childEnv }
+    );
+    const execRes = JSON.parse(execRaw);
+    assert.equal(execRes.success, true);
+    assert.equal(execRes.walletProvider, "purr");
+    assert.equal(execRes.tx_hash, "0x" + "99".repeat(32));
+    assert.equal(receivedPaymentSig.x402Version, 2);
+    assert.equal(receivedPaymentSig.accepted.network, "eip155:8453");
+    assert.equal(receivedPaymentSig.payload.authorization.from, payer);
+    assert.equal(receivedPaymentSig.payload.authorization.to, payTo);
+    assert.equal(receivedPaymentSig.payload.authorization.value, "10000");
+  } finally {
+    await gw.close();
+    rmSync(tmpBin, { recursive: true, force: true });
   }
 });

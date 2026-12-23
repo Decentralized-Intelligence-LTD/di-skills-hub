@@ -61,12 +61,17 @@ const TOOLS = [
   {
     name: "di_preview_x402_payment",
     description:
-      "Step 1 of 2 (x402 pay-per-run, no charge): Preview the live x402 payment quote on BNB Smart Chain (eip155:56) via Binance Agentic Wallet (`baw`). Always display resourceUrl, payTo, amount/priceUsd, tokenSymbol, tokenAddress, and needApproveFirst and wait for explicit user confirmation before calling di_execute_x402_roundtable.",
+      "Step 1 of 2 (x402 pay-per-run, no charge): Preview the live x402 payment quote on BSC (eip155:56) or Base (eip155:8453) via Binance Agentic Wallet (`baw`) or Purr-Fect Claw (`purr`). Always display walletProvider, resourceUrl, network, payTo, amount/priceUsd, tokenSymbol, tokenAddress, and needApproveFirst and wait for explicit user confirmation before calling di_execute_x402_roundtable.",
     inputSchema: {
       type: "object",
       required: ["question"],
       properties: {
         question: { type: "string", description: "Event or market question to simulate" },
+        wallet: {
+          type: "string",
+          enum: ["auto", "baw", "purr"],
+          description: "Wallet provider: auto (default), baw (Binance Agentic Wallet), or purr (Purr-Fect Claw)",
+        },
         kols: {
           type: "string",
           description: "Optional comma-separated list of up to 3 KOL handles (omit for auto-match)",
@@ -78,13 +83,18 @@ const TOOLS = [
   {
     name: "di_execute_x402_roundtable",
     description:
-      "Step 2 of 2 (call ONLY after explicit user confirmation): Sign & settle x402 payment via `baw`, stream progress updates, and return the full structured Markdown intelligence report plus settlement tx_hash.",
+      "Step 2 of 2 (call ONLY after explicit user confirmation): Sign & settle x402 payment via `baw` or `purr`, stream progress updates, and return the full structured Markdown intelligence report plus settlement tx_hash.",
     inputSchema: {
       type: "object",
       required: ["paymentId", "selectedIndex", "question"],
       properties: {
         paymentId: { type: "string", description: "paymentId returned by di_preview_x402_payment" },
         selectedIndex: { type: "number", description: "1-based option index from preview" },
+        wallet: {
+          type: "string",
+          enum: ["auto", "baw", "purr"],
+          description: "Wallet provider matching preview (optional, auto-detected from paymentId)",
+        },
         idempotencyKey: { type: "string", description: "idempotencyKey returned by preview" },
         question: { type: "string", description: "Exact question passed to preview" },
         kols: { type: "string", description: "Optional comma-separated KOL handles matching preview" },
@@ -157,6 +167,7 @@ function formatRunOutput(data) {
     `---`,
     `- Run ID: \`${data.run_id || "-"}\``,
     data.facts_as_of ? `- Facts As Of: ${data.facts_as_of}` : null,
+    data.walletProvider ? `- Wallet: \`${data.walletProvider}\`` : null,
     data.tx_hash ? `- Settlement Tx: \`${data.tx_hash}\`` : null,
     data.sandbox ? `- Mode: Sandbox (\`di_test_public\`)` : null,
     data.updateNotice ? `- ${formatUpdateNoticeLine(data.updateNotice, data.lang)}` : null,
@@ -202,6 +213,7 @@ async function handleToolCall(name, args = {}, meta = {}) {
   if (name === "di_preview_x402_payment") {
     const preview = await previewX402Payment({
       question: args.question,
+      wallet: args.wallet || "auto",
       kols: parseKols(args.kols),
       lang: args.lang,
       apiBase: DEFAULT_API_BASE,
@@ -217,6 +229,7 @@ async function handleToolCall(name, args = {}, meta = {}) {
     const data = await executeX402Roundtable({
       paymentId: args.paymentId,
       selectedIndex: args.selectedIndex || 1,
+      wallet: args.wallet || "auto",
       idempotencyKey: args.idempotencyKey,
       question: args.question,
       kols: parseKols(args.kols),
